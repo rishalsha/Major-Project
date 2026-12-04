@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -618,3 +620,414 @@ def test_sample_data_manifest_and_session_delete(isolated_env):
         del_res = client.delete(f"/api/dashboard/sessions/{sid}", headers=headers)
         assert del_res.status_code == 200
         assert del_res.json()["deleted"] is True
+
+
+def test_parallel_agent_execution_and_overlap(isolated_env, monkeypatch):
+    from src.agents.candidate_ranker import CandidateRankingAgent
+    from src.agents.communication_agent import CommunicationAgent
+    from src.agents.resume_screener import ResumeScreeningAgent
+
+    # 1. ResumeScreeningAgent async concurrency overlaps across candidates & matches sync output
+    screener = ResumeScreeningAgent(use_llm=False)
+    sample_candidates = [
+        {
+            "candidate_uid": "CAND-P01",
+            "file": "p1.txt",
+            "skills": ["Python", "FastAPI", "Docker"],
+            "experience_years": 5,
+            "experience_highlights": ["Backend developer"],
+            "anonymized_text": "Built Python FastAPI APIs deployed with Docker and PostgreSQL",
+        },
+        {
+            "candidate_uid": "CAND-P02",
+            "file": "p2.txt",
+            "skills": ["Python", "SQL", "Docker"],
+            "experience_years": 3,
+            "experience_highlights": ["Platform developer"],
+            "anonymized_text": "Developed Python microservices and SQL pipelines with Docker",
+        },
+    ]
+    jd_analysis = {
+        "requirements": ["Python", "FastAPI", "Docker"],
+        "required_skills": ["Python", "FastAPI"],
+        "preferred_skills": ["Docker"],
+        "min_experience_years": 2,
+        "scoring_weights": {"resume": 0.3, "skills": 0.25, "experience": 0.15, "verification": 0.3},
+    }
+    sync_screen = screener.screen_anonymized_candidates(sample_candidates, jd_analysis, "Python FastAPI engineer")
+
+    screen_lock = threading.Lock()
+    screen_inflight = 0
+    screen_max = 0
+    orig_screen_fn = screener._heuristic_anonymized_screen
+
+    def traced_screen(*args, **kwargs):
+        nonlocal screen_inflight, screen_max
+        with screen_lock:
+            screen_inflight += 1
+            screen_max = max(screen_max, screen_inflight)
+        time.sleep(0.05)
+        try:
+            return orig_screen_fn(*args, **kwargs)
+        finally:
+            with screen_lock:
+                screen_inflight -= 1
+
+    monkeypatch.setattr(screener, "_heuristic_anonymized_screen", traced_screen)
+    async_screen = asyncio.run(
+        screener.screen_anonymized_candidates_async(sample_candidates, jd_analysis, "Python FastAPI engineer")
+    )
+    assert screen_max == 2
+    assert async_screen["summary"]["eligible_count"] == sync_screen["summary"]["eligible_count"]
+    assert [c["candidate_uid"] for c in async_screen["eligible_candidates"]] == [
+        c["candidate_uid"] for c in sync_screen["eligible_candidates"]
+    ]
+
+    # 2. CandidateRankingAgent async concurrency overlaps skills & experience across candidates & matches sync output
+    ranker = CandidateRankingAgent()
+    ranking_input = {"screening_results": async_screen, "jd_analysis": jd_analysis, "job_description": "Python FastAPI engineer"}
+    sync_rank = ranker.rank_candidates(ranking_input)
+
+    rank_lock = threading.Lock()
+    rank_inflight = 0
+    rank_max = 0
+    orig_skills = ranker._semantic_skills_match
+    orig_exp = ranker._semantic_experience_match
+
+    def traced_skills(*args, **kwargs):
+        nonlocal rank_inflight, rank_max
+        with rank_lock:
+            rank_inflight += 1
+            rank_max = max(rank_max, rank_inflight)
+        time.sleep(0.05)
+        try:
+            return orig_skills(*args, **kwargs)
+        finally:
+            with rank_lock:
+                rank_inflight -= 1
+
+    def traced_exp(*args, **kwargs):
+        nonlocal rank_inflight, rank_max
+        with rank_lock:
+            rank_inflight += 1
+            rank_max = max(rank_max, rank_inflight)
+        time.sleep(0.05)
+        try:
+            return orig_exp(*args, **kwargs)
+        finally:
+            with rank_lock:
+                rank_inflight -= 1
+
+    monkeypatch.setattr(ranker, "_semantic_skills_match", traced_skills)
+    monkeypatch.setattr(ranker, "_semantic_experience_match", traced_exp)
+    async_rank = asyncio.run(ranker.rank_candidates_async(ranking_input))
+    assert rank_max >= 2
+    assert [c["candidate_uid"] for c in async_rank["ranking_report"]["ranked_candidates"]] == [
+        c["candidate_uid"] for c in sync_rank["ranking_report"]["ranked_candidates"]
+    ]
+
+    # 3. CommunicationAgent dispatches multiple emails concurrently
+    comm = CommunicationAgent()
+    comm.smtp_config["test_mode"] = False
+    email_inflight = 0
+    email_max = 0
+
+    async def fake_send_real(to_email: str, subject: str, body: str) -> str:
+        nonlocal email_inflight, email_max
+        email_inflight += 1
+        email_max = max(email_max, email_inflight)
+        await asyncio.sleep(0.05)
+        email_inflight -= 1
+        return "sent"
+
+    monkeypatch.setattr(comm, "_send_real_email", fake_send_real)
+    status_res = asyncio.run(
+        comm.send_status_notifications(
+            [
+                {"candidate_uid": "C1", "candidate_name": "One", "candidate_email": "one@example.com", "decision": "REJECT"},
+                {"candidate_uid": "C2", "candidate_name": "Two", "candidate_email": "two@example.com", "decision": "HOLD"},
+                {"candidate_uid": "C3", "candidate_name": "Three", "candidate_email": "three@example.com", "decision": "REJECT"},
+            ],
+            company_name="HireIQ",
+            job_title="Backend Engineer",
+        )
+    )
+    assert email_max == 3
+    assert status_res["emails_sent"] == 3
+
+
+def test_langgraph_parallel_screening_and_background_and_phase2_comm(isolated_env, monkeypatch):
+    r1, r2 = _write_sample_resumes(isolated_env)
+
+    def fake_get(url, headers=None, timeout=None, **kwargs):
+        class Resp:
+            def __init__(self, status_code=200, text="", json_data=None):
+                self.status_code = status_code
+                self.text = text
+                self._json = json_data
+
+            @property
+            def ok(self):
+                return 200 <= self.status_code < 400
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return self._json
+
+        if "api.github.com/users/" in url and "/repos" in url:
+            return Resp(200, "", [{"name": "api", "language": "Python", "stargazers_count": 3}])
+        if "api.github.com/users/" in url:
+            return Resp(200, "", {"login": "alicej", "public_repos": 2, "followers": 4})
+        return Resp(200, "<html><head><title>Alice Portfolio</title></head><body>Python FastAPI Docker</body></html>")
+
+    monkeypatch.setattr("src.agents.background_analyzer.requests.get", fake_get)
+
+    orchestrator = RecruitmentOrchestrator(use_llm=False)
+
+    # Track overlap between Phase 1 screening and background_verification nodes
+    phase1_active = set()
+    phase1_saw_parallel = False
+
+    orig_screen = orchestrator.screening_agent.screen_anonymized_candidates_async
+    orig_bg = orchestrator.background_agent.verify_anonymized_candidates
+
+    async def traced_screen(*args, **kwargs):
+        nonlocal phase1_saw_parallel
+        phase1_active.add("screening")
+        if "background" in phase1_active:
+            phase1_saw_parallel = True
+        await asyncio.sleep(0.05)
+        try:
+            return await orig_screen(*args, **kwargs)
+        finally:
+            phase1_active.discard("screening")
+
+    async def traced_bg(*args, **kwargs):
+        nonlocal phase1_saw_parallel
+        phase1_active.add("background")
+        if "screening" in phase1_active:
+            phase1_saw_parallel = True
+        await asyncio.sleep(0.05)
+        try:
+            return await orig_bg(*args, **kwargs)
+        finally:
+            phase1_active.discard("background")
+
+    monkeypatch.setattr(orchestrator.screening_agent, "screen_anonymized_candidates_async", traced_screen)
+    monkeypatch.setattr(orchestrator.background_agent, "verify_anonymized_candidates", traced_bg)
+
+    async def _run():
+        nonlocal status_call_count
+        phase1_state = await orchestrator.start_workflow(
+            user_id=1,
+            session_name="Parallel Graph Test",
+            job_description="Senior Python FastAPI Engineer",
+            resume_paths=[str(r1), str(r2)],
+            workflow_config={"run_background": True, "run_scheduling": True, "auto_approve_all": False, "auto_confirm_slots": True},
+        )
+        assert phase1_saw_parallel is True
+        assert phase1_state["status"] == "awaiting_review"
+        assert phase1_state["background_results"]["verified_count"] >= 1
+        ranked = phase1_state["ranking_results"]["ranking_report"]["ranked_candidates"]
+        assert len(ranked) == 2
+
+        decisions = [
+            {"candidate_uid": ranked[0]["candidate_uid"], "decision": "APPROVE INTERVIEW"},
+            {"candidate_uid": ranked[1]["candidate_uid"], "decision": "REJECT"},
+        ]
+        phase2_state = await orchestrator.submit_recruiter_decisions(
+            run_id=phase1_state["run_id"],
+            decisions=decisions,
+            auto_confirm_slots=True,
+        )
+        assert phase2_saw_parallel is True
+        assert status_call_count == 1
+        assert phase2_state["status"] == "completed"
+        assert phase2_state["communication_results"]["invitations"]["emails_sent"] == 1
+        assert phase2_state["communication_results"]["status_notifications"]["emails_sent"] == 1
+
+    # Track Phase 2 scheduling running concurrently with REJECT/HOLD status notifications without double-sending
+    phase2_active = set()
+    phase2_saw_parallel = False
+    status_call_count = 0
+
+    orig_sched = orchestrator.scheduling_agent.schedule_interviews
+    orig_status = orchestrator.communication_agent.send_status_notifications
+
+    async def traced_sched(*args, **kwargs):
+        nonlocal phase2_saw_parallel
+        phase2_active.add("scheduling")
+        if "status_emails" in phase2_active:
+            phase2_saw_parallel = True
+        await asyncio.sleep(0.05)
+        try:
+            return await orig_sched(*args, **kwargs)
+        finally:
+            phase2_active.discard("scheduling")
+
+    async def traced_status(*args, **kwargs):
+        nonlocal phase2_saw_parallel, status_call_count
+        status_call_count += 1
+        phase2_active.add("status_emails")
+        if "scheduling" in phase2_active:
+            phase2_saw_parallel = True
+        await asyncio.sleep(0.05)
+        try:
+            return await orig_status(*args, **kwargs)
+        finally:
+            phase2_active.discard("status_emails")
+
+    monkeypatch.setattr(orchestrator.scheduling_agent, "schedule_interviews", traced_sched)
+    monkeypatch.setattr(orchestrator.communication_agent, "send_status_notifications", traced_status)
+
+    asyncio.run(_run())
+
+
+def test_jd_pdf_upload_extracts_title_department_location_and_description(isolated_env, monkeypatch):
+    monkeypatch.setattr(
+        "src.utils.file_parser.ResumeParser.parse_pdf",
+        lambda path: (
+            "Job Title: Staff Platform Engineer\n"
+            "Department: Infrastructure Engineering\n"
+            "Location: Bengaluru, Hybrid\n"
+            "Experience: 5+ years\n\n"
+            "Requirements:\n"
+            "- Python, FastAPI, Docker, and Kubernetes\n"
+            "- Design distributed workflows\n"
+        ),
+    )
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": "jduploader",
+                "email": "jduploader@hireiq.ai",
+                "company_name": "HireIQ",
+                "password": "securepassword",
+            },
+        )
+        token = reg.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        bad_res = client.post(
+            "/api/jd/parse-file",
+            headers=headers,
+            files={"file": ("job.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        )
+        assert bad_res.status_code == 400
+
+        txt_res = client.post(
+            "/api/jd/parse-file",
+            headers=headers,
+            files={
+                "file": (
+                    "backend_role.md",
+                    b"# Senior Data Platform Engineer\nLocation: Remote\n- Python, SQL, Kafka, Airflow\n",
+                    "text/markdown",
+                )
+            },
+        )
+        assert txt_res.status_code == 200
+        assert "Data Platform Engineer" in txt_res.json()["job_title"]
+        assert txt_res.json()["work_location"] == "Remote"
+
+        res = client.post(
+            "/api/jd/parse-file",
+            headers=headers,
+            files={"file": ("staff_platform.pdf", b"%PDF-1.4 fake pdf payload", "application/pdf")},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["job_title"] == "Staff Platform Engineer"
+        assert body["department"] == "Infrastructure Engineering"
+        assert body["work_location"] == "Bengaluru, Hybrid"
+        assert "Python, FastAPI, Docker, and Kubernetes" in body["description"]
+        assert body["jd_analysis"]["is_technical"] is True
+
+
+def test_batch_shortlist_approves_multiple_and_rejects_others_via_api(isolated_env):
+    r1, r2 = _write_sample_resumes(isolated_env)
+    r3 = isolated_env / "carol_resume.txt"
+    r3.write_text(
+        "Carol White\n"
+        "carol.white@example.com | 555-321-7654\n"
+        "Summary: Python & Docker Engineer with 4 years backend experience.\n"
+        "Education: B.Sc Computer Science\n",
+        encoding="utf-8",
+    )
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": "batchuser",
+                "email": "batch@hireiq.ai",
+                "company_name": "HireIQ",
+                "password": "securepassword",
+            },
+        )
+        headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+        with open(r1, "rb") as f1, open(r2, "rb") as f2, open(r3, "rb") as f3:
+            run_res = client.post(
+                "/api/workflows/run",
+                headers=headers,
+                data={
+                    "session_name": "Batch Shortlist Run",
+                    "job_description": "Senior Python Engineer with Docker and APIs",
+                    "run_background": "false",
+                    "use_llm": "false",
+                },
+                files=[
+                    ("files", ("alice_resume.txt", f1, "text/plain")),
+                    ("files", ("bob_resume.txt", f2, "text/plain")),
+                    ("files", ("carol_resume.txt", f3, "text/plain")),
+                ],
+            )
+        assert run_res.status_code == 200
+        run_id = run_res.json()["run_id"]
+        ranked = run_res.json()["state"]["ranking_results"]["ranking_report"]["ranked_candidates"]
+        assert len(ranked) == 3
+
+        shortlisted = ranked[:2]
+        rejected = ranked[2:]
+
+        dec_res = client.post(
+            f"/api/workflows/{run_id}/review-decision",
+            headers=headers,
+            json={
+                "incremental": True,
+                "auto_confirm_slots": True,
+                "decisions": [
+                    {
+                        "candidate_uid": c["candidate_uid"],
+                        "decision": "APPROVE INTERVIEW",
+                        "subject": "Invite for {candidate_name}",
+                        "body": "Hi {candidate_name}, slot is {interview_date} at {interview_time}",
+                    }
+                    for c in shortlisted
+                ]
+                + [
+                    {
+                        "candidate_uid": c["candidate_uid"],
+                        "decision": "REJECT",
+                        "subject": "Update for {candidate_name}",
+                        "body": "Thank you {candidate_name} for applying to {job_title}.",
+                    }
+                    for c in rejected
+                ],
+            },
+        )
+        assert dec_res.status_code == 200
+        dec_body = dec_res.json()
+        assert dec_body["status"] == "completed"
+        invitations = dec_body["communication_results"]["invitations"]["sent_emails"]
+        status_emails = dec_body["communication_results"]["status_notifications"]["sent_emails"]
+        assert len(invitations) == 2
+        assert len(status_emails) == 1
+        assert all("{candidate_name}" not in e["body"] for e in invitations + status_emails)
+        assert all("{interview_date}" not in e["body"] for e in invitations)
+        assert len(dec_body["scheduled_interviews"]["scheduled_interviews"]) == 2

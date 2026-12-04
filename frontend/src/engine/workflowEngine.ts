@@ -199,7 +199,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'Manual Review Queue',
     subtitle: 'Flagged, low-confidence or missing evidence',
     kind: 'review',
-    x: 224,
+    x: 19,
     y: 574,
     width: 176,
     height: 74,
@@ -212,7 +212,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'Human Recruiter Review',
     subtitle: 'Review scores, evidence, explanations',
     kind: 'review',
-    x: 454,
+    x: 249,
     y: 574,
     width: 176,
     height: 74,
@@ -225,7 +225,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'Recruiter decision',
     subtitle: 'Approve interview or Reject / Hold',
     kind: 'decision',
-    x: 670,
+    x: 465,
     y: 569,
     width: 176,
     height: 84,
@@ -239,7 +239,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     subtitle: 'Check availability / propose slots',
     kind: 'agent',
     agentNumber: 5,
-    x: 670,
+    x: 465,
     y: 686,
     width: 176,
     height: 74,
@@ -252,7 +252,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'Slot confirmed?',
     subtitle: 'Verify mutual availability',
     kind: 'decision',
-    x: 670,
+    x: 465,
     y: 794,
     width: 176,
     height: 82,
@@ -265,7 +265,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'Request new availability',
     subtitle: 'or return to recruiter',
     kind: 'process',
-    x: 430,
+    x: 225,
     y: 800,
     width: 176,
     height: 70,
@@ -279,7 +279,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     subtitle: 'Send approved invitation / status',
     kind: 'agent',
     agentNumber: 6,
-    x: 912,
+    x: 767,
     y: 798,
     width: 184,
     height: 74,
@@ -292,7 +292,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'SQLite',
     subtitle: 'Scores, decisions, audit logs',
     kind: 'database',
-    x: 912,
+    x: 767,
     y: 660,
     width: 184,
     height: 74,
@@ -305,7 +305,7 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     title: 'Dashboard',
     subtitle: 'Final status, rankings, explanations, audit flags',
     kind: 'dashboard',
-    x: 912,
+    x: 767,
     y: 542,
     width: 184,
     height: 74,
@@ -510,13 +510,13 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'manual_review_queue',
     phase: 2,
     label: 'FLAG / LOW CONFIDENCE',
-    labelPos: { x: 236, y: 506 },
+    labelPos: { x: 107, y: 516 },
     branchKey: 'quality_flag',
     waypoints: [
       { x: 337, y: 424 },
       { x: 337, y: 460 },
-      { x: 312, y: 460 },
-      { x: 312, y: 574 },
+      { x: 107, y: 460 },
+      { x: 107, y: 574 },
     ],
     durationTicks: 5,
   },
@@ -526,8 +526,8 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'human_recruiter_review',
     phase: 2,
     waypoints: [
-      { x: 400, y: 611 },
-      { x: 454, y: 611 },
+      { x: 195, y: 611 },
+      { x: 249, y: 611 },
     ],
     durationTicks: 5,
   },
@@ -537,13 +537,11 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'human_recruiter_review',
     phase: 2,
     label: 'PASS',
-    labelPos: { x: 466, y: 450 },
+    labelPos: { x: 363, y: 506 },
     branchKey: 'quality_pass',
     waypoints: [
       { x: 337, y: 424 },
-      { x: 337, y: 460 },
-      { x: 542, y: 460 },
-      { x: 542, y: 574 },
+      { x: 337, y: 574 },
     ],
     durationTicks: 6,
   },
@@ -553,8 +551,8 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'recruiter_decision',
     phase: 2,
     waypoints: [
-      { x: 630, y: 611 },
-      { x: 670, y: 611 },
+      { x: 425, y: 611 },
+      { x: 465, y: 611 },
     ],
     durationTicks: 5,
   },
@@ -564,11 +562,11 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'interview_scheduling',
     phase: 2,
     label: 'APPROVE INTERVIEW',
-    labelPos: { x: 696, y: 672 },
+    labelPos: { x: 491, y: 672 },
     branchKey: 'approve',
     waypoints: [
-      { x: 758, y: 653 },
-      { x: 758, y: 686 },
+      { x: 553, y: 653 },
+      { x: 553, y: 686 },
     ],
     durationTicks: 5,
   },
@@ -578,8 +576,8 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'slot_confirmed_gate',
     phase: 2,
     waypoints: [
-      { x: 758, y: 760 },
-      { x: 758, y: 794 },
+      { x: 553, y: 760 },
+      { x: 553, y: 794 },
     ],
     durationTicks: 5,
   },
@@ -589,11 +587,11 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'request_new_availability',
     phase: 2,
     label: 'NO',
-    labelPos: { x: 638, y: 824 },
+    labelPos: { x: 433, y: 824 },
     branchKey: 'slot_no',
     waypoints: [
-      { x: 670, y: 835 },
-      { x: 606, y: 835 },
+      { x: 465, y: 835 },
+      { x: 401, y: 835 },
     ],
     durationTicks: 5,
   },
@@ -603,9 +601,9 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'interview_scheduling',
     phase: 2,
     waypoints: [
-      { x: 518, y: 800 },
-      { x: 518, y: 723 },
-      { x: 670, y: 723 },
+      { x: 313, y: 800 },
+      { x: 313, y: 723 },
+      { x: 465, y: 723 },
     ],
     durationTicks: 6,
   },
@@ -615,11 +613,11 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'communication_agent',
     phase: 2,
     label: 'YES',
-    labelPos: { x: 878, y: 850 },
+    labelPos: { x: 703, y: 850 },
     branchKey: 'slot_yes',
     waypoints: [
-      { x: 846, y: 835 },
-      { x: 912, y: 835 },
+      { x: 641, y: 835 },
+      { x: 767, y: 835 },
     ],
     durationTicks: 5,
   },
@@ -629,13 +627,13 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'communication_agent',
     phase: 2,
     label: 'REJECT / HOLD',
-    labelPos: { x: 880, y: 672 },
+    labelPos: { x: 705, y: 672 },
     branchKey: 'reject',
     waypoints: [
-      { x: 846, y: 611 },
-      { x: 878, y: 611 },
-      { x: 878, y: 835 },
-      { x: 912, y: 835 },
+      { x: 641, y: 611 },
+      { x: 703, y: 611 },
+      { x: 703, y: 835 },
+      { x: 767, y: 835 },
     ],
     durationTicks: 7,
   },
@@ -645,8 +643,8 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'sqlite_store',
     phase: 2,
     waypoints: [
-      { x: 1004, y: 798 },
-      { x: 1004, y: 734 },
+      { x: 859, y: 798 },
+      { x: 859, y: 734 },
     ],
     durationTicks: 5,
   },
@@ -656,8 +654,8 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'dashboard_output',
     phase: 2,
     waypoints: [
-      { x: 1004, y: 660 },
-      { x: 1004, y: 616 },
+      { x: 859, y: 660 },
+      { x: 859, y: 616 },
     ],
     durationTicks: 5,
   },
@@ -1344,6 +1342,265 @@ export function getSyncBranchProgress(state: WorkflowRunState): {
   return { ready, total: SYNC_REQUIRED_EDGES.length };
 }
 
+export interface LiveWorkflowSseEvent {
+  stage?: string;
+  event_type?: string;
+  node_id?: string;
+  summary?: string;
+  details?: Record<string, any>;
+}
+
+/**
+ * Apply a single real SSE event from FastAPI / LangGraph to the workflow canvas state,
+ * transitioning nodes and setting outgoing edges to 'flowing' so live propagation renders.
+ */
+export function applyLiveWorkflowEvent(
+  state: WorkflowRunState,
+  evt: LiveWorkflowSseEvent
+): WorkflowRunState {
+  const nodes = { ...state.nodes };
+  const edges = { ...state.edges };
+  const branchConfig = { ...state.branchConfig };
+
+  const markNodeCompleted = (id: WorkflowNodeId, summary?: string, status: 'completed' | 'flagged' = 'completed') => {
+    nodes[id] = {
+      ...nodes[id],
+      status,
+      progress: 100,
+      outputSummary: summary || nodes[id].outputSummary,
+    };
+    for (const e of WORKFLOW_EDGES) {
+      if (e.to === id && edges[e.id].status !== 'skipped') {
+        edges[e.id] = { ...edges[e.id], status: 'completed', progress: 100 };
+      }
+    }
+  };
+
+  const markNodeRunning = (id: WorkflowNodeId, summary?: string, progress = 45) => {
+    for (const e of WORKFLOW_EDGES) {
+      if (e.to === id && edges[e.id].status !== 'skipped') {
+        edges[e.id] = { ...edges[e.id], status: 'completed', progress: 100 };
+      }
+    }
+    if (nodes[id].status !== 'completed' && nodes[id].status !== 'flagged') {
+      nodes[id] = {
+        ...nodes[id],
+        status: 'running',
+        progress: Math.max(nodes[id].progress, progress),
+        outputSummary: summary || nodes[id].outputSummary,
+      };
+    }
+  };
+
+  const flowOutgoingFrom = (id: WorkflowNodeId, excludeEdges: Set<string> = new Set()) => {
+    for (const e of WORKFLOW_EDGES) {
+      if (e.from !== id || excludeEdges.has(e.id)) continue;
+      const targetStatus = nodes[e.to]?.status;
+      if (targetStatus === 'completed' || targetStatus === 'flagged' || targetStatus === 'skipped') {
+        continue;
+      }
+      if (edges[e.id].status === 'idle') {
+        edges[e.id] = { ...edges[e.id], status: 'flowing', progress: 25 };
+      }
+    }
+  };
+
+  const evtType = evt.event_type || '';
+  const nodeId = evt.node_id as WorkflowNodeId | undefined;
+
+  if (evt.stage === 'background_verification' && evtType !== 'node_completed') {
+    branchConfig.verificationNeeded = true;
+    markNodeCompleted('verification_gate');
+    edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'completed', progress: 100 };
+    markNodeRunning(
+      'background_verification',
+      evt.summary,
+      evtType === 'node_started' ? 30 : 65
+    );
+    return { ...state, branchConfig, nodes, edges };
+  }
+
+  if (!nodeId || !(nodeId in nodes)) {
+    return state;
+  }
+
+  if (evtType === 'node_started') {
+    if (nodeId === 'orchestrator') {
+      markNodeCompleted('start_ui');
+      edges.e_start_orch = { ...edges.e_start_orch, status: 'flowing', progress: 55 };
+    }
+    if (nodeId === 'anonymization') {
+      markNodeCompleted('resume_parsing');
+      edges.e_orch_parse = { ...edges.e_orch_parse, status: 'completed', progress: 100 };
+      edges.e_parse_anon = { ...edges.e_parse_anon, status: 'completed', progress: 100 };
+    }
+    if (nodeId === 'background_verification') {
+      branchConfig.verificationNeeded = true;
+      markNodeCompleted('verification_gate');
+      edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'completed', progress: 100 };
+    }
+    if (nodeId === 'candidate_ranking') {
+      markNodeCompleted('verification_gate');
+      edges.e_screen_vgate = { ...edges.e_screen_vgate, status: 'completed', progress: 100 };
+      if (nodes.background_verification.status === 'idle') {
+        branchConfig.verificationNeeded = false;
+        nodes.background_verification = { ...nodes.background_verification, status: 'skipped', progress: 0 };
+        edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'skipped', progress: 0 };
+        edges.e_bg_rank = { ...edges.e_bg_rank, status: 'skipped', progress: 0 };
+        edges.e_vgate_rank = { ...edges.e_vgate_rank, status: 'completed', progress: 100 };
+      } else {
+        edges.e_vgate_rank = { ...edges.e_vgate_rank, status: 'skipped', progress: 0 };
+      }
+    }
+    if (nodeId === 'manual_review_queue') {
+      branchConfig.qualityGateFlagged = true;
+      markNodeCompleted('quality_gate');
+      edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'completed', progress: 100 };
+      edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
+    }
+    markNodeRunning(nodeId, evt.summary);
+    return { ...state, branchConfig, nodes, edges };
+  }
+
+  if (evtType === 'node_completed') {
+    if (nodeId === 'orchestrator') {
+      markNodeCompleted('start_ui');
+      edges.e_start_orch = { ...edges.e_start_orch, status: 'completed', progress: 100 };
+      markNodeCompleted('orchestrator');
+      flowOutgoingFrom('orchestrator');
+      return { ...state, branchConfig, nodes, edges };
+    }
+    if (nodeId === 'anonymization') {
+      markNodeCompleted('resume_parsing');
+      edges.e_orch_parse = { ...edges.e_orch_parse, status: 'completed', progress: 100 };
+      edges.e_parse_anon = { ...edges.e_parse_anon, status: 'completed', progress: 100 };
+    }
+    if (nodeId === 'resume_screening') {
+      markNodeCompleted('resume_screening', evt.summary);
+      edges.e_screen_vgate = { ...edges.e_screen_vgate, status: 'flowing', progress: 45 };
+      if (branchConfig.verificationNeeded) {
+        edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'flowing', progress: 30 };
+      }
+      return { ...state, branchConfig, nodes, edges };
+    }
+    if (nodeId === 'background_verification') {
+      branchConfig.verificationNeeded = true;
+      markNodeCompleted('verification_gate');
+      edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'completed', progress: 100 };
+      markNodeCompleted('background_verification', evt.summary);
+      edges.e_bg_rank = { ...edges.e_bg_rank, status: 'flowing', progress: 35 };
+      return { ...state, branchConfig, nodes, edges };
+    }
+    if (nodeId === 'fairness_audit') {
+      const gateStr = String(evt.details?.overall_gate || 'PASS');
+      const flagged = gateStr !== 'PASS';
+      branchConfig.qualityGateFlagged = flagged;
+      markNodeCompleted('fairness_audit', evt.summary);
+      edges.e_fair_qgate = { ...edges.e_fair_qgate, status: 'flowing', progress: 40 };
+      if (flagged) {
+        edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'flowing', progress: 25 };
+        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
+      } else {
+        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'flowing', progress: 25 };
+        edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'skipped', progress: 0 };
+        nodes.manual_review_queue = { ...nodes.manual_review_queue, status: 'skipped', progress: 0 };
+      }
+      return { ...state, branchConfig, nodes, edges };
+    }
+    if (nodeId === 'manual_review_queue') {
+      branchConfig.qualityGateFlagged = true;
+      markNodeCompleted('quality_gate');
+      markNodeCompleted('manual_review_queue', evt.summary, 'flagged');
+      edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'completed', progress: 100 };
+      edges.e_manual_human = { ...edges.e_manual_human, status: 'flowing', progress: 35 };
+      edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
+      return { ...state, branchConfig, nodes, edges };
+    }
+    if (nodeId === 'human_recruiter_review') {
+      markNodeCompleted('quality_gate');
+      edges.e_fair_qgate = { ...edges.e_fair_qgate, status: 'completed', progress: 100 };
+      if (nodes.manual_review_queue.status === 'idle') {
+        nodes.manual_review_queue = { ...nodes.manual_review_queue, status: 'skipped', progress: 0 };
+        edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'skipped', progress: 0 };
+        edges.e_manual_human = { ...edges.e_manual_human, status: 'skipped', progress: 0 };
+        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'completed', progress: 100 };
+      } else {
+        edges.e_manual_human = { ...edges.e_manual_human, status: 'completed', progress: 100 };
+      }
+      nodes.human_recruiter_review = {
+        ...nodes.human_recruiter_review,
+        status: 'paused_human',
+        progress: 100,
+      };
+      return {
+        ...state,
+        branchConfig,
+        awaitingRecruiterDecision: true,
+        nodes,
+        edges,
+      };
+    }
+
+    markNodeCompleted(nodeId, evt.summary);
+    flowOutgoingFrom(nodeId);
+    return { ...state, branchConfig, nodes, edges };
+  }
+
+  return state;
+}
+
+/**
+ * Smoothly advance active 'flowing' edges and 'running' nodes during a live SSE stream
+ * without fabricating or completing any backend steps prematurely.
+ */
+export function advanceLiveFlowTick(state: WorkflowRunState): WorkflowRunState {
+  let changed = false;
+  const edges = { ...state.edges };
+  const nodes = { ...state.nodes };
+
+  for (const edge of Object.values(edges)) {
+    if (edge.status === 'flowing' && edge.progress < 96) {
+      edges[edge.id] = { ...edge, progress: Math.min(96, edge.progress + 18) };
+      changed = true;
+    }
+  }
+  for (const node of Object.values(nodes)) {
+    if (node.status === 'running' && node.progress < 90) {
+      nodes[node.id] = { ...node, progress: Math.min(90, node.progress + 8) };
+      changed = true;
+    }
+  }
+
+  return changed ? { ...state, edges, nodes } : state;
+}
+
+const SUPPORTED_UPLOAD_EXTENSIONS = [
+  '.pdf',
+  '.docx',
+  '.doc',
+  '.zip',
+  '.txt',
+  '.md',
+  '.markdown',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.xml',
+  '.html',
+  '.htm',
+  '.rst',
+  '.log',
+  '.text',
+  '.tex',
+  '.org',
+  '.rtf',
+  '.ini',
+  '.cfg',
+  '.conf',
+];
+
 export function validateResumeUploadBatch(
   files: Array<{ name: string; sizeKb: number }>
 ): {
@@ -1359,12 +1616,7 @@ export function validateResumeUploadBatch(
 
   const items: UploadedResumeFile[] = files.map((file, idx) => {
     const normalized = file.name.trim().toLowerCase();
-    const isSupported =
-      normalized.endsWith('.pdf') ||
-      normalized.endsWith('.docx') ||
-      normalized.endsWith('.doc') ||
-      normalized.endsWith('.txt') ||
-      normalized.endsWith('.zip');
+    const isSupported = SUPPORTED_UPLOAD_EXTENSIONS.some((ext) => normalized.endsWith(ext));
 
     if (!isSupported) {
       invalidTypeCount += 1;
@@ -1373,7 +1625,7 @@ export function validateResumeUploadBatch(
         name: file.name,
         sizeKb: file.sizeKb,
         valid: false,
-        issue: 'Unsupported file type (.pdf, .docx, or .txt required)',
+        issue: 'Unsupported file type (.pdf, .docx, text files, or .zip supported)',
       };
     }
 

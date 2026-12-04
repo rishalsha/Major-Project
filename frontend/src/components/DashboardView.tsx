@@ -37,7 +37,7 @@ export function DashboardView({
   const avgFairnessRate =
     jobs.length > 0
       ? Math.round(jobs.reduce((sum, j) => sum + j.fairnessPassRate, 0) / jobs.length)
-      : 100;
+      : null;
 
   const completedNodesCount = activeWorkflow
     ? Object.values(activeWorkflow.nodes).filter(
@@ -105,10 +105,10 @@ export function DashboardView({
           <div className="text-xs font-medium text-slate-500">Fairness Audit Consistency</div>
           <div className="mt-2 flex items-baseline justify-between">
             <span className="font-display text-3xl font-bold text-slate-900 tabular-nums">
-              {avgFairnessRate}%
+              {avgFairnessRate === null ? '—' : `${avgFairnessRate}%`}
             </span>
             <span className="text-xs font-mono text-emerald-700 font-medium">
-              Pass rate
+              {avgFairnessRate === null ? 'No runs yet' : 'Pass rate'}
             </span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500">

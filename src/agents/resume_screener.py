@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import re
@@ -193,6 +194,73 @@ class ResumeScreeningAgent:
             "anonymized": True,
         }
 
+    def _screen_single_anonymized_candidate(
+        self,
+        candidate: Dict[str, Any],
+        jd_analysis: Dict[str, Any],
+        job_description: str,
+    ) -> Dict[str, Any]:
+        """Screen one anonymized candidate (sync helper safe for thread offloading)."""
+        uid = candidate["candidate_uid"]
+        anon_text = candidate.get("anonymized_text", "")
+        if not anon_text:
+            return {"candidate_uid": uid, "reason": "Empty anonymized resume", "error": True}
+
+        result: Optional[Dict[str, Any]] = None
+        if self.use_llm and hasattr(self, "llm_helper") and self.llm_helper.is_available():
+            llm_res = self.llm_helper.screen_eligibility(anon_text, job_description)
+            if not llm_res.get("error") and "Request failed" not in llm_res.get("reason", ""):
+                # Enforce anonymization: scrub PII fields from screening output
+                llm_res["candidate_uid"] = uid
+                llm_res["file"] = candidate.get("file", "")
+                llm_res["filename"] = candidate.get("filename", "")
+                llm_res["anonymized"] = True
+                c_info = llm_res.setdefault("candidate_info", {})
+                c_info["name"] = uid
+                c_info["email"] = "[REDACTED_EMAIL]"
+                c_info["phone"] = "[REDACTED_PHONE]"
+                if not llm_res.get("skills_summary", {}).get("skills"):
+                    llm_res.setdefault("skills_summary", {})["skills"] = candidate.get("skills", [])
+                # Backfill evidence heuristically if LLM returned empty evidence list
+                if not llm_res.get("evidence"):
+                    fallback = self._heuristic_anonymized_screen(candidate, jd_analysis, job_description)
+                    llm_res["evidence"] = fallback["evidence"]
+                    llm_res.setdefault("missing_evidence", fallback["missing_evidence"])
+                    llm_res.setdefault("confidence_score", fallback["confidence_score"])
+                    llm_res.setdefault("overall_score", fallback["overall_score"])
+                result = llm_res
+
+        if result is None:
+            result = self._heuristic_anonymized_screen(candidate, jd_analysis, job_description)
+        return result
+
+    @staticmethod
+    def _assemble_screening_summary(
+        results: List[Dict[str, Any]],
+        total_count: int,
+    ) -> Dict[str, Any]:
+        eligible_candidates: List[Dict[str, Any]] = []
+        ineligible_candidates: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        for res in results:
+            if res.get("error"):
+                errors.append(res)
+            elif res.get("eligible"):
+                eligible_candidates.append(res)
+            else:
+                ineligible_candidates.append(res)
+        return {
+            "eligible_candidates": eligible_candidates,
+            "ineligible_candidates": ineligible_candidates,
+            "errors": errors,
+            "summary": {
+                "total_screened": total_count,
+                "eligible_count": len(eligible_candidates),
+                "ineligible_count": len(ineligible_candidates),
+                "error_count": len(errors),
+            },
+        }
+
     def screen_anonymized_candidates(
         self,
         anonymized_candidates: List[Dict[str, Any]],
@@ -203,57 +271,33 @@ class ResumeScreeningAgent:
         2. Resume Screening Agent (Workflow 1/2)
         Performs semantic matching + evidence extraction exclusively on anonymized resumes.
         """
-        eligible_candidates: List[Dict[str, Any]] = []
-        ineligible_candidates: List[Dict[str, Any]] = []
-        errors: List[Dict[str, Any]] = []
+        results = [
+            self._screen_single_anonymized_candidate(candidate, jd_analysis, job_description)
+            for candidate in anonymized_candidates
+        ]
+        return self._assemble_screening_summary(results, len(anonymized_candidates))
 
-        for candidate in anonymized_candidates:
-            uid = candidate["candidate_uid"]
-            anon_text = candidate.get("anonymized_text", "")
-            if not anon_text:
-                errors.append({"candidate_uid": uid, "reason": "Empty anonymized resume", "error": True})
-                continue
+    async def screen_anonymized_candidates_async(
+        self,
+        anonymized_candidates: List[Dict[str, Any]],
+        jd_analysis: Dict[str, Any],
+        job_description: str,
+        max_concurrency: int = 5,
+    ) -> Dict[str, Any]:
+        """
+        2. Resume Screening Agent (Concurrent Async)
+        Screens anonymized resumes concurrently with bounded Gemini concurrency.
+        """
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
-            result: Optional[Dict[str, Any]] = None
-            if self.use_llm and hasattr(self, "llm_helper") and self.llm_helper.is_available():
-                llm_res = self.llm_helper.screen_eligibility(anon_text, job_description)
-                if not llm_res.get("error") and "Request failed" not in llm_res.get("reason", ""):
-                    # Enforce anonymization: scrub PII fields from screening output
-                    llm_res["candidate_uid"] = uid
-                    llm_res["file"] = candidate.get("file", "")
-                    llm_res["filename"] = candidate.get("filename", "")
-                    llm_res["anonymized"] = True
-                    c_info = llm_res.setdefault("candidate_info", {})
-                    c_info["name"] = uid
-                    c_info["email"] = "[REDACTED_EMAIL]"
-                    c_info["phone"] = "[REDACTED_PHONE]"
-                    if not llm_res.get("skills_summary", {}).get("skills"):
-                        llm_res.setdefault("skills_summary", {})["skills"] = candidate.get("skills", [])
-                    # Backfill evidence heuristically if LLM returned empty evidence list
-                    if not llm_res.get("evidence"):
-                        fallback = self._heuristic_anonymized_screen(candidate, jd_analysis, job_description)
-                        llm_res["evidence"] = fallback["evidence"]
-                        llm_res.setdefault("missing_evidence", fallback["missing_evidence"])
-                        llm_res.setdefault("confidence_score", fallback["confidence_score"])
-                        llm_res.setdefault("overall_score", fallback["overall_score"])
-                    result = llm_res
+        async def _worker(cand: Dict[str, Any]) -> Dict[str, Any]:
+            async with semaphore:
+                return await asyncio.to_thread(
+                    self._screen_single_anonymized_candidate,
+                    cand,
+                    jd_analysis,
+                    job_description,
+                )
 
-            if result is None:
-                result = self._heuristic_anonymized_screen(candidate, jd_analysis, job_description)
-
-            if result.get("eligible"):
-                eligible_candidates.append(result)
-            else:
-                ineligible_candidates.append(result)
-
-        return {
-            "eligible_candidates": eligible_candidates,
-            "ineligible_candidates": ineligible_candidates,
-            "errors": errors,
-            "summary": {
-                "total_screened": len(anonymized_candidates),
-                "eligible_count": len(eligible_candidates),
-                "ineligible_count": len(ineligible_candidates),
-                "error_count": len(errors),
-            },
-        }
+        results = await asyncio.gather(*(_worker(c) for c in anonymized_candidates))
+        return self._assemble_screening_summary(list(results), len(anonymized_candidates))

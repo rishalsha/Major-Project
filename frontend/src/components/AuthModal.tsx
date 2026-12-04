@@ -4,11 +4,19 @@ import { BackendUser, loginUser, registerUser } from '../api/hireiqApi';
 
 interface AuthModalProps {
   open: boolean;
-  onClose: () => void;
+  required?: boolean;
+  backendOffline?: boolean;
+  onClose?: () => void;
   onAuthenticated: (user: BackendUser) => void;
 }
 
-export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
+export function AuthModal({
+  open,
+  required = false,
+  backendOffline = false,
+  onClose,
+  onAuthenticated,
+}: AuthModalProps) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('admin');
   const [email, setEmail] = useState('');
@@ -34,7 +42,9 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
               password,
             });
       onAuthenticated(res.user);
-      onClose();
+      if (!required) {
+        onClose?.();
+      }
     } catch (err: any) {
       setError(err?.message || 'Authentication failed');
     } finally {
@@ -44,7 +54,9 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${
+        required ? 'bg-slate-100' : 'bg-slate-900/50 backdrop-blur-[1px]'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
@@ -57,22 +69,30 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
             </div>
             <div>
               <h2 id="auth-modal-title" className="font-display text-base font-bold text-slate-900">
-                {mode === 'login' ? 'Sign In to HireIQ Backend' : 'Create Recruiter Account'}
+                {mode === 'login' ? 'Sign In to HireIQ' : 'Create Recruiter Account'}
               </h2>
-              <p className="text-xs text-slate-500">Connects UI to FastAPI + SQLite + LangGraph</p>
+              <p className="text-xs text-slate-500">Sign in required to access HireIQ workspace</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close sign in dialog"
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {!required && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close sign in dialog"
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
+          {backendOffline && (
+            <div className="flex items-start gap-2 p-3 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+              <span>Backend API appears offline. Start the server before signing in.</span>
+            </div>
+          )}
           {error && (
             <div className="flex items-start gap-2 p-3 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-rose-600" />
@@ -175,17 +195,21 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           )}
 
           <div className="pt-2 flex items-center justify-end gap-2.5">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
-            >
-              Cancel
-            </button>
+            {!required && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+              >
+                Cancel
+              </button>
+            )}
             <button
               type="submit"
               disabled={loading}
-              className="px-5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg"
+              className={`px-5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg ${
+                required ? 'w-full' : ''
+              }`}
             >
               {loading ? 'Connecting...' : mode === 'login' ? 'Sign In' : 'Create Account'}
             </button>

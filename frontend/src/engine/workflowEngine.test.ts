@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SEED_CANDIDATES, SEED_JOBS } from '../data/seedData';
 import {
+  advanceLiveFlowTick,
   advanceWorkflowTick,
+  applyLiveWorkflowEvent,
   applyRecruiterDecisionToWorkflow,
   createInitialWorkflowState,
   draftDecisionEmail,
@@ -180,4 +182,24 @@ test('draftDecisionEmail creates tailored invite and rejection drafts and geomet
   );
   assert.equal(Math.round(mid.x), 100);
   assert.equal(Math.round(mid.y), 0);
+});
+
+test('applyLiveWorkflowEvent transitions SSE nodes and flowing edges cleanly', () => {
+  let state = createInitialWorkflowState('run-sse-1', undefined, false);
+  state = applyLiveWorkflowEvent(state, { node_id: 'orchestrator', event_type: 'node_completed' });
+  assert.equal(state.nodes.orchestrator.status, 'completed');
+  assert.equal(state.edges.e_orch_jd.status, 'flowing');
+  assert.equal(state.edges.e_orch_parse.status, 'flowing');
+  assert.equal(state.edges.e_orch_valid.status, 'flowing');
+
+  state = advanceLiveFlowTick(state);
+  assert.ok(state.edges.e_orch_jd.progress > 25);
+
+  state = applyLiveWorkflowEvent(state, { node_id: 'jd_analysis', event_type: 'node_completed' });
+  assert.equal(state.edges.e_orch_jd.status, 'completed');
+  assert.equal(state.edges.e_jd_sync.status, 'flowing');
+
+  state = applyLiveWorkflowEvent(state, { node_id: 'human_recruiter_review', event_type: 'node_completed' });
+  assert.equal(state.nodes.human_recruiter_review.status, 'paused_human');
+  assert.equal(state.awaitingRecruiterDecision, true);
 });

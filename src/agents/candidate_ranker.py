@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from typing import Dict, List, Optional
@@ -17,16 +18,8 @@ class CandidateRankingAgent:
         else:
             print("⚠️ Candidate Ranking Agent running in deterministic fallback mode (no GEMINI_API_KEY).")
     
-    def rank_candidates(self, ranking_input: Dict) -> Optional[Dict]:
-        """
-        Main ranking method that accepts input from orchestration
-        DECISION LOGIC:
-        1. If background verification was run (has verified_candidates) → Use ONLY verified candidates
-        2. If background verification was NOT run → Use ALL screening eligible candidates
-        """
-        print("\n🎯 Starting SEMANTIC Candidate Ranking...")
-        
-        # Load job description & dynamic weights
+    def _prepare_ranking_context(self, ranking_input: Dict):
+        """Extract JD text, dynamic weights, and eligible candidates for ranking."""
         jd_analysis = ranking_input.get("jd_analysis", {})
         job_description = ranking_input.get("job_description") or self._load_job_description()
         scoring_weights = jd_analysis.get("scoring_weights") or {
@@ -35,110 +28,168 @@ class CandidateRankingAgent:
             "experience": 0.15,
             "verification": 0.30,
         }
-        
-        # Extract candidates based on workflow decision
         candidates_data = self._extract_candidates_based_on_workflow(ranking_input)
-        
+        return job_description, scoring_weights, candidates_data
+
+    def _build_ranked_candidate(
+        self,
+        candidate: Dict,
+        index: int,
+        scoring_weights: Dict[str, float],
+        semantic_skills_score: float,
+        semantic_experience_score: float,
+    ) -> Dict:
+        """Assemble a ranked candidate payload from evaluated semantic scores."""
+        uid = candidate.get("candidate_uid") or candidate.get("name", f"CAND-{index:03d}")
+        verification_score = float(candidate.get("verification_score", 0) or 0)
+        resume_score = float(candidate.get("score", 5.0) or 5.0)
+
+        comprehensive_score = self._calculate_semantic_score(
+            verification_score=verification_score,
+            resume_score=resume_score,
+            semantic_skills_score=semantic_skills_score,
+            semantic_experience_score=semantic_experience_score,
+            weights=scoring_weights,
+        )
+
+        evidence = candidate.get("evidence", [])
+        missing_evidence = candidate.get("missing_evidence", [])
+        confidence_score = float(candidate.get("confidence_score", 0.8))
+        verified_claims = candidate.get("verified_claims", [])
+
+        explanation_summary = (
+            f"Weighted score {comprehensive_score}/10 based on resume fit ({resume_score}/10), "
+            f"skills alignment ({semantic_skills_score}/10), and experience fit ({semantic_experience_score}/10)"
+            + (f", plus verification ({verification_score}/10)." if verification_score > 0 else ".")
+        )
+
+        return {
+            "candidate_uid": uid,
+            "name": candidate.get("name", uid),
+            "candidate_name": candidate.get("name", uid),
+            "comprehensive_score": comprehensive_score,
+            "semantic_scores": {
+                "verification": verification_score,
+                "resume": resume_score,
+                "skills_semantic": semantic_skills_score,
+                "experience_semantic": semantic_experience_score,
+            },
+            "weights_applied": scoring_weights,
+            "skills": candidate.get("skills", []),
+            "experience_years": candidate.get("experience_years", 0),
+            "email": candidate.get("email", ""),
+            "verification_score": verification_score,
+            "verified_claims": verified_claims,
+            "verification_details": candidate.get("verification_details", {}),
+            "evidence": evidence,
+            "missing_evidence": missing_evidence,
+            "confidence_score": confidence_score,
+            "explanations": {
+                "summary": explanation_summary,
+                "score_breakdown": {
+                    "resume": resume_score,
+                    "skills_semantic": semantic_skills_score,
+                    "experience_semantic": semantic_experience_score,
+                    "verification": verification_score,
+                },
+                "strengths": [e.get("criterion", "") for e in evidence[:5] if isinstance(e, dict)],
+                "gaps": missing_evidence[:5],
+                "verified_claims": verified_claims,
+            },
+            "source": candidate.get("source", "unknown"),
+            "semantic_analysis": True,
+        }
+
+    def _finalize_ranking(self, ranked_candidates: List[Dict]) -> Dict:
+        """Sort ranked candidates, assign ranks, summarize, and persist results."""
+        ranked_candidates.sort(key=lambda x: x["comprehensive_score"], reverse=True)
+        for i, candidate in enumerate(ranked_candidates, 1):
+            candidate["rank"] = i
+        ranking_result = self._prepare_semantic_ranking_result(ranked_candidates)
+        self._save_ranking_results(ranking_result)
+        return ranking_result
+
+    def rank_candidates(self, ranking_input: Dict) -> Optional[Dict]:
+        """
+        Main ranking method that accepts input from orchestration
+        DECISION LOGIC:
+        1. If background verification was run (has verified_candidates) → Use ONLY verified candidates
+        2. If background verification was NOT run → Use ALL screening eligible candidates
+        """
+        print("\n🎯 Starting SEMANTIC Candidate Ranking...")
+
+        job_description, scoring_weights, candidates_data = self._prepare_ranking_context(ranking_input)
         if not candidates_data:
             print("❌ No candidates found for ranking.")
             return self._create_empty_ranking_result()
-        
+
         print(f"📊 Semantically analyzing {len(candidates_data)} candidates...")
-        
-        # Rank candidates with semantic analysis
+
         ranked_candidates = []
         for i, candidate in enumerate(candidates_data, 1):
             uid = candidate.get("candidate_uid") or candidate.get("name", f"CAND-{i:03d}")
             print(f"   🔍 Analyzing candidate {i}/{len(candidates_data)}: {uid}")
-            
-            # Semantic analysis
+
             semantic_skills_score = self._semantic_skills_match(
-                candidate.get("skills", []), 
-                job_description
+                candidate.get("skills", []),
+                job_description,
             )
-            
             semantic_experience_score = self._semantic_experience_match(
                 candidate.get("experience_years", 0),
-                job_description
+                job_description,
             )
-            
-            # Get base scores
-            verification_score = float(candidate.get("verification_score", 0) or 0)
-            resume_score = float(candidate.get("score", 5.0) or 5.0)
-            
-            # Calculate comprehensive semantic score using dynamic JD weights
-            comprehensive_score = self._calculate_semantic_score(
-                verification_score=verification_score,
-                resume_score=resume_score,
+            ranked_candidates.append(
+                self._build_ranked_candidate(
+                    candidate=candidate,
+                    index=i,
+                    scoring_weights=scoring_weights,
+                    semantic_skills_score=semantic_skills_score,
+                    semantic_experience_score=semantic_experience_score,
+                )
+            )
+
+        return self._finalize_ranking(ranked_candidates)
+
+    async def rank_candidates_async(self, ranking_input: Dict, max_concurrency: int = 5) -> Optional[Dict]:
+        """Rank candidates concurrently by running semantic skill & experience checks in parallel."""
+        print("\n🎯 Starting CONCURRENT SEMANTIC Candidate Ranking...")
+
+        job_description, scoring_weights, candidates_data = self._prepare_ranking_context(ranking_input)
+        if not candidates_data:
+            print("❌ No candidates found for ranking.")
+            return self._create_empty_ranking_result()
+
+        print(f"📊 Semantically analyzing {len(candidates_data)} candidates concurrently (max_concurrency={max_concurrency})...")
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _rank_one(index: int, candidate: Dict) -> Dict:
+            uid = candidate.get("candidate_uid") or candidate.get("name", f"CAND-{index:03d}")
+            async with semaphore:
+                print(f"   🔍 Analyzing candidate {index}/{len(candidates_data)}: {uid}")
+                semantic_skills_score, semantic_experience_score = await asyncio.gather(
+                    asyncio.to_thread(
+                        self._semantic_skills_match,
+                        candidate.get("skills", []),
+                        job_description,
+                    ),
+                    asyncio.to_thread(
+                        self._semantic_experience_match,
+                        candidate.get("experience_years", 0),
+                        job_description,
+                    ),
+                )
+            return self._build_ranked_candidate(
+                candidate=candidate,
+                index=index,
+                scoring_weights=scoring_weights,
                 semantic_skills_score=semantic_skills_score,
                 semantic_experience_score=semantic_experience_score,
-                weights=scoring_weights,
             )
 
-            evidence = candidate.get("evidence", [])
-            missing_evidence = candidate.get("missing_evidence", [])
-            confidence_score = float(candidate.get("confidence_score", 0.8))
-            verified_claims = candidate.get("verified_claims", [])
-
-            explanation_summary = (
-                f"Weighted score {comprehensive_score}/10 based on resume fit ({resume_score}/10), "
-                f"skills alignment ({semantic_skills_score}/10), and experience fit ({semantic_experience_score}/10)"
-                + (f", plus verification ({verification_score}/10)." if verification_score > 0 else ".")
-            )
-            
-            # Create ranked candidate
-            ranked_candidate = {
-                "candidate_uid": uid,
-                "name": candidate.get("name", uid),
-                "candidate_name": candidate.get("name", uid),
-                "comprehensive_score": comprehensive_score,
-                "semantic_scores": {
-                    "verification": verification_score,
-                    "resume": resume_score,
-                    "skills_semantic": semantic_skills_score,
-                    "experience_semantic": semantic_experience_score
-                },
-                "weights_applied": scoring_weights,
-                "skills": candidate.get("skills", []),
-                "experience_years": candidate.get("experience_years", 0),
-                "email": candidate.get("email", ""),
-                "verification_score": verification_score,
-                "verified_claims": verified_claims,
-                "verification_details": candidate.get("verification_details", {}),
-                "evidence": evidence,
-                "missing_evidence": missing_evidence,
-                "confidence_score": confidence_score,
-                "explanations": {
-                    "summary": explanation_summary,
-                    "score_breakdown": {
-                        "resume": resume_score,
-                        "skills_semantic": semantic_skills_score,
-                        "experience_semantic": semantic_experience_score,
-                        "verification": verification_score,
-                    },
-                    "strengths": [e.get("criterion", "") for e in evidence[:5] if isinstance(e, dict)],
-                    "gaps": missing_evidence[:5],
-                    "verified_claims": verified_claims,
-                },
-                "source": candidate.get("source", "unknown"),
-                "semantic_analysis": True
-            }
-            ranked_candidates.append(ranked_candidate)
-        
-        # Sort by comprehensive score
-        ranked_candidates.sort(key=lambda x: x["comprehensive_score"], reverse=True)
-        
-        # Add ranks
-        for i, candidate in enumerate(ranked_candidates, 1):
-            candidate["rank"] = i
-        
-        # Prepare result
-        ranking_result = self._prepare_semantic_ranking_result(ranked_candidates)
-        
-        # Save
-        self._save_ranking_results(ranking_result)
-        
-        return ranking_result
+        ranked_candidates = list(
+            await asyncio.gather(*[_rank_one(i, cand) for i, cand in enumerate(candidates_data, 1)])
+        )
+        return self._finalize_ranking(ranked_candidates)
     
     def _extract_candidates_based_on_workflow(self, ranking_input: Dict) -> List[Dict]:
         """

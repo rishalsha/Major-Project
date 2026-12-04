@@ -45,6 +45,15 @@ export interface IncrementalDecisionPayload {
   body?: string;
 }
 
+export interface BatchDecisionItemPayload {
+  candidate_uid: string;
+  decision: 'APPROVE INTERVIEW' | 'REJECT' | 'HOLD';
+  notes?: string;
+  selected_slot?: string;
+  subject?: string;
+  body?: string;
+}
+
 const TOKEN_STORAGE_KEY = 'hireiq_access_token';
 const API_BASE = (import.meta as any).env?.VITE_API_BASE_URL || '';
 
@@ -246,6 +255,45 @@ export async function fetchRealSampleBatch(): Promise<{ jobDescription: string; 
     jobDescription: manifest.job_description || '',
     files: realFiles,
   };
+}
+
+export interface ParsedJdFileResponse {
+  filename: string;
+  job_title: string;
+  department: string;
+  work_location: string;
+  description: string;
+  raw_text: string;
+  requirements: string[];
+  qualifications: string[];
+  experience: string;
+  key_responsibilities: string[];
+  ai_extracted: boolean;
+}
+
+export async function parseJdFile(file: File): Promise<ParsedJdFileResponse> {
+  const formData = new FormData();
+  formData.append('file', file, file.name);
+  return apiFetch('/api/jd/parse-file', {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export async function submitBatchDecisions(payload: {
+  runId: string;
+  decisions: BatchDecisionItemPayload[];
+  autoConfirmSlots?: boolean;
+}): Promise<any> {
+  return apiFetch(`/api/workflows/${encodeURIComponent(payload.runId)}/review-decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      incremental: true,
+      auto_confirm_slots: payload.autoConfirmSlots ?? true,
+      decisions: payload.decisions,
+    }),
+  });
 }
 
 export async function submitIncrementalDecision(payload: IncrementalDecisionPayload): Promise<any> {

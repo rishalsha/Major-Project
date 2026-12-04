@@ -15,7 +15,7 @@ from src.utils.link_extractor import extract_permitted_profile_links
 class InputValidationAgent:
     """Validates uploaded resume files and extracts permitted verification sources."""
 
-    ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+    ALLOWED_EXTENSIONS = ResumeParser.SUPPORTED_EXTENSIONS | {""}
     MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB per resume
     MIN_TEXT_LENGTH = 30
 

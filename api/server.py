@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import time
 import uuid
 import zipfile
@@ -30,6 +31,7 @@ from orchestration import (
     subscribe_live_events,
     unsubscribe_live_events,
 )
+from src.utils.file_parser import ResumeParser
 from src.utils.jd_analyzer import SemanticJDAnalyzer
 from src.utils.llm_helper import get_gemini_api_key, get_gemini_model
 
@@ -275,6 +277,74 @@ def confirm_jd(payload: JDConfirmRequest, current_user: Dict[str, Any] = Depends
         needs_scheduling=payload.needs_scheduling,
     )
     return {"workflow_config": workflow_cfg}
+
+
+@app.post("/api/jd/parse-file")
+async def parse_jd_file(
+    file: UploadFile = File(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Upload a JD file (.pdf, .docx, .txt, .md, .csv, etc.), extract raw text, and extract structured fields via AI."""
+    filename = os.path.basename(file.filename or "")
+    ext = os.path.splitext(filename)[1].lower()
+    disallowed_binary_exts = {
+        ".exe", ".dll", ".so", ".bin", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+        ".ico", ".bmp", ".mp3", ".mp4", ".mov", ".avi", ".zip", ".tar", ".gz",
+        ".7z", ".rar", ".woff", ".woff2", ".ttf", ".otf",
+    }
+    if ext in disallowed_binary_exts:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported JD file type. Please upload a PDF, DOCX, or text-based document.",
+        )
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded JD file is empty.")
+
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        raw_text = ResumeParser.parse_resume(tmp_path) or ""
+        if not raw_text and ext not in ResumeParser.SUPPORTED_EXTENSIONS:
+            raw_text = ResumeParser.parse_plain_text(tmp_path, ext=ext) or ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    cleaned_raw = raw_text.strip()
+    if len(cleaned_raw) < 10:
+        raise HTTPException(status_code=400, detail="Could not extract readable text from the uploaded JD file.")
+
+    analyzer = SemanticJDAnalyzer()
+    extracted = analyzer.extract_jd_details(cleaned_raw)
+    analysis = analyzer.analyze_jd_for_pipeline(cleaned_raw)
+
+    title = (extracted.get("job_title") or analysis.get("job_title") or "").strip()
+    if title.lower() in {"", "position"}:
+        title = os.path.splitext(filename)[0].replace("_", " ").replace("-", " ").strip()
+
+    work_location = (extracted.get("work_location") or analysis.get("work_location") or "").strip()
+    if work_location.lower() == "not specified":
+        work_location = ""
+
+    return {
+        "filename": filename,
+        "job_title": title,
+        "department": (extracted.get("department") or "Engineering").strip(),
+        "work_location": work_location,
+        "description": (extracted.get("clean_description") or cleaned_raw).strip(),
+        "raw_text": cleaned_raw,
+        "requirements": extracted.get("requirements") or analysis.get("requirements", []),
+        "qualifications": extracted.get("qualifications") or analysis.get("qualifications", []),
+        "experience": extracted.get("experience") or analysis.get("experience", ""),
+        "key_responsibilities": extracted.get("key_responsibilities", []),
+        "jd_analysis": analysis,
+        "ai_extracted": bool(analyzer.client),
+    }
 
 
 # ================================================================

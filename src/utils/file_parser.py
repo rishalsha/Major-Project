@@ -6,6 +6,14 @@ import zipfile
 from typing import Optional, List
 
 class ResumeParser:
+    PLAIN_TEXT_EXTENSIONS = {
+        ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml",
+        ".xml", ".html", ".htm", ".rst", ".log", ".text", ".tex", ".org",
+        ".rtf", ".ini", ".cfg", ".conf",
+    }
+    DOCUMENT_EXTENSIONS = {".pdf", ".docx", ".doc"}
+    SUPPORTED_EXTENSIONS = DOCUMENT_EXTENSIONS | PLAIN_TEXT_EXTENSIONS
+
     @staticmethod
     def extract_zip(zip_path: str, extract_to: str) -> List[str]:
         """Extract resumes from zip file (handles nested folders)"""
@@ -16,7 +24,8 @@ class ResumeParser:
                 # Get all extracted files
                 for root, dirs, files in os.walk(extract_to):
                     for file in files:
-                        if file.lower().endswith(('.pdf', '.docx', '.txt')):
+                        ext = os.path.splitext(file)[1].lower()
+                        if ext in ResumeParser.SUPPORTED_EXTENSIONS:
                             full_path = os.path.join(root, file)
                             all_files.append(full_path)
             print(f"✅ Extracted {len(all_files)} resume files from zip")
@@ -55,31 +64,58 @@ class ResumeParser:
             return None
 
     @staticmethod
+    def parse_plain_text(file_path: str, ext: str = "") -> Optional[str]:
+        """Read UTF-8/text files cleanly, stripping markup from HTML or RTF when present."""
+        try:
+            with open(file_path, "rb") as raw_f:
+                sample = raw_f.read(4096)
+            if b"\x00" in sample:
+                return None
+
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+
+            if ext in {".html", ".htm"}:
+                text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+                text = re.sub(r"<[^>]+>", " ", text)
+                text = re.sub(r"[ \t]+", " ", text)
+            elif ext == ".rtf":
+                text = re.sub(r"\\[a-zA-Z]+-?\d*\s?", " ", text)
+                text = re.sub(r"[{}]", "", text)
+
+            cleaned = text.strip()
+            return cleaned if cleaned else None
+        except Exception as e:
+            print(f"Error reading text file {file_path}: {e}")
+            return None
+
+    @staticmethod
     def parse_resume(file_path: str) -> Optional[str]:
-        """Main method to parse any resume format"""
+        """Main method to parse any supported document or text file."""
         if not os.path.exists(file_path):
             return None
-        
-        file_ext = file_path.lower().split('.')[-1]
-        text = None
-        
-        if file_ext == 'pdf':
-            text = ResumeParser.parse_pdf(file_path)
-        elif file_ext == 'docx':
-            text = ResumeParser.parse_docx(file_path)
-        elif file_ext == 'txt':
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                text = f.read()
-        
-        return text
+
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext == ".pdf":
+            return ResumeParser.parse_pdf(file_path)
+        if ext == ".docx":
+            return ResumeParser.parse_docx(file_path)
+        if ext == ".doc":
+            # Best-effort fallback for plain/UTF-8 .doc files saved cleanly
+            return ResumeParser.parse_plain_text(file_path, ext=ext)
+        if ext in ResumeParser.PLAIN_TEXT_EXTENSIONS or ext == "":
+            return ResumeParser.parse_plain_text(file_path, ext=ext)
+
+        return None
 
     @staticmethod
     def get_all_resumes(folder_path: str) -> List[str]:
-        """Get all resume files from folder (including subfolders)"""
+        """Get all supported resume files from folder (including subfolders)"""
         resume_files = []
         for root, dirs, files in os.walk(folder_path):
             for filename in files:
-                if filename.lower().endswith(('.pdf', '.docx', '.txt')):
+                ext = os.path.splitext(filename)[1].lower()
+                if ext in ResumeParser.SUPPORTED_EXTENSIONS:
                     full_path = os.path.join(root, filename)
                     resume_files.append(full_path)
         return resume_files

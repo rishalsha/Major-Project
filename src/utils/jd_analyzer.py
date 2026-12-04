@@ -38,9 +38,12 @@ class SemanticJDAnalyzer:
         print("📋 EXTRACTING JD DETAILS FOR CONFIRMATION")
         print("="*60)
         
-        if not jd_text or len(jd_text.strip()) < 10 or not self.client:
+        if not jd_text or len(jd_text.strip()) < 10:
             return self._get_default_extraction()
-        
+
+        if not self.client:
+            return self._heuristic_extract_jd_details(jd_text)
+
         try:
             prompt = f"""
             Extract key details from this job description. Focus on understanding the semantic meaning.
@@ -51,11 +54,13 @@ class SemanticJDAnalyzer:
             Extract and return the following information in JSON format:
             {{
               "job_title": "The primary job title/position name",
+              "department": "Department or team name (e.g., 'Engineering', 'Product', 'Data', 'Design', 'Operations')",
               "requirements": ["List of key technical/skill requirements"],
               "qualifications": ["List of educational/certification qualifications"],
               "experience": "Required years of experience (e.g., '3-5 years' or 'Entry Level')",
               "work_location": "Work location/mode (e.g., 'Remote', 'New York, NY', 'Hybrid')",
               "key_responsibilities": ["Main job responsibilities"],
+              "clean_description": "Well-structured, concise full job description text preserving role overview, key responsibilities, and required qualifications/skills cleanly formatted with line breaks.",
               "missing_fields": ["List any fields that couldn't be extracted from the JD"]
             }}
             
@@ -79,7 +84,7 @@ class SemanticJDAnalyzer:
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.1,
-                max_tokens=800
+                max_tokens=1400
             )
             
             result = response.choices[0].message.content
@@ -90,10 +95,11 @@ class SemanticJDAnalyzer:
                 extracted = json.loads(json_match.group())
                 
                 # Validate and clean
-                extracted = self._validate_extraction(extracted)
+                extracted = self._validate_extraction(extracted, raw_text=jd_text)
                 
                 print("\n✅ EXTRACTED DETAILS:")
                 print(f"   Job Title: {extracted.get('job_title', 'N/A')}")
+                print(f"   Department: {extracted.get('department', 'N/A')}")
                 print(f"   Requirements: {len(extracted.get('requirements', []))} items")
                 print(f"   Qualifications: {len(extracted.get('qualifications', []))} items")
                 print(f"   Experience: {extracted.get('experience', 'N/A')}")
@@ -106,36 +112,118 @@ class SemanticJDAnalyzer:
             
         except Exception as e:
             print(f"❌ Extraction failed: {e}")
-            return self._get_default_extraction()
+            return self._heuristic_extract_jd_details(jd_text)
         
-        return self._get_default_extraction()
-    
-    def _validate_extraction(self, extracted: Dict) -> Dict:
+        return self._heuristic_extract_jd_details(jd_text)
+
+    def _heuristic_extract_jd_details(self, jd_text: str) -> Dict:
+        """Deterministic fallback extraction for JD uploads when LLM is unavailable."""
+        lines = [line.strip() for line in jd_text.splitlines() if line.strip()]
+        job_title = ""
+        department = ""
+        work_location = ""
+        experience = ""
+        requirements: List[str] = []
+        qualifications: List[str] = []
+        responsibilities: List[str] = []
+
+        for line in lines:
+            lower = line.lower()
+            if not job_title:
+                m = re.match(r"^(?:job\s*title|title|role|position)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+                if m:
+                    job_title = m.group(1).strip()
+            if not department:
+                m = re.match(r"^(?:department|team|division|practice)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+                if m:
+                    department = m.group(1).strip()
+            if not work_location:
+                m = re.match(r"^(?:work\s*location|location|office)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+                if m:
+                    work_location = m.group(1).strip()
+            if not experience:
+                m = re.match(r"^(?:experience|years\s*of\s*experience)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+                if m:
+                    experience = m.group(1).strip()
+
+            stripped = line.lstrip("-*• \t")
+            if 4 <= len(stripped) <= 140:
+                if any(k in lower for k in ("degree", "b.tech", "bachelor", "master", "phd", "certification")):
+                    qualifications.append(stripped)
+                elif any(
+                    k in lower
+                    for k in ("python", "fastapi", "sql", "react", "typescript", "docker", "kubernetes", "aws", "git", "api", "llm", "langgraph")
+                ):
+                    requirements.append(stripped)
+                elif line.startswith(("-", "*", "•")):
+                    responsibilities.append(stripped)
+
+        if not job_title and lines:
+            first = lines[0]
+            if len(first) <= 80:
+                job_title = re.sub(r"^(?:job\s*description\s*[:\-]?\s*)", "", first, flags=re.IGNORECASE).strip() or "Position"
+
+        if not department:
+            lower_all = jd_text.lower()
+            if any(k in lower_all for k in ("engineer", "developer", "backend", "frontend", "devops", "software")):
+                department = "Engineering"
+            elif any(k in lower_all for k in ("data scientist", "analytics", "machine learning", "ai researcher")):
+                department = "Data & AI"
+            elif any(k in lower_all for k in ("product manager", "product owner", "roadmap")):
+                department = "Product"
+            elif any(k in lower_all for k in ("designer", "ux", "ui", "figma")):
+                department = "Design"
+            elif any(k in lower_all for k in ("operations", "coordinator", "hr", "recruiter")):
+                department = "Operations"
+            else:
+                department = "Engineering"
+
+        if not work_location:
+            loc_match = re.search(r"\b(Remote|Hybrid|On-?site|Bengaluru|Bangalore|New York|San Francisco|London)\b", jd_text, re.IGNORECASE)
+            work_location = loc_match.group(0) if loc_match else "Not specified"
+
+        if not experience:
+            exp_match = re.search(r"\b(\d+\s*(?:\+|-\s*\d+)?\s*years?)\b", jd_text, re.IGNORECASE)
+            experience = exp_match.group(1) if exp_match else "Not specified"
+
+        extracted = {
+            "job_title": job_title or "Position",
+            "department": department,
+            "requirements": requirements[:8],
+            "qualifications": qualifications[:5],
+            "experience": experience,
+            "work_location": work_location,
+            "key_responsibilities": responsibilities[:6],
+            "clean_description": jd_text.strip(),
+            "missing_fields": [],
+        }
+        return self._validate_extraction(extracted, raw_text=jd_text)
+
+    def _validate_extraction(self, extracted: Dict, raw_text: str = "") -> Dict:
         """Validate and clean extracted data"""
-        # Ensure all required fields exist
         defaults = {
             "job_title": "Position",
+            "department": "Engineering",
             "requirements": [],
             "qualifications": [],
             "experience": "Not specified",
             "work_location": "Not specified",
             "key_responsibilities": [],
+            "clean_description": raw_text.strip() if raw_text else "",
             "missing_fields": []
         }
         
         for key, default_value in defaults.items():
             if key not in extracted or not extracted[key]:
                 extracted[key] = default_value
-                if key not in extracted.get('missing_fields', []):
+                if key not in ("clean_description", "missing_fields") and key not in extracted.get('missing_fields', []):
                     if 'missing_fields' not in extracted:
                         extracted['missing_fields'] = []
                     extracted['missing_fields'].append(key)
         
-        # Clean lists
         for list_field in ['requirements', 'qualifications', 'key_responsibilities', 'missing_fields']:
             if list_field in extracted:
                 if isinstance(extracted[list_field], list):
-                    # Remove empty strings
                     extracted[list_field] = [item for item in extracted[list_field] if item and str(item).strip()]
                 else:
                     extracted[list_field] = []
@@ -146,11 +234,13 @@ class SemanticJDAnalyzer:
         """Return default empty extraction"""
         return {
             "job_title": "",
+            "department": "Engineering",
             "requirements": [],
             "qualifications": [],
             "experience": "",
             "work_location": "",
             "key_responsibilities": [],
+            "clean_description": "",
             "missing_fields": ["job_title", "requirements", "qualifications", "experience", "work_location"]
         }
     

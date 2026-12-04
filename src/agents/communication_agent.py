@@ -101,70 +101,83 @@ class CommunicationAgent:
             }
         }
     
-    async def send_interview_confirmation(self,
-                                         scheduled_interviews: List[Dict],
-                                         interview_mode: str = "online",
-                                         location: str = None,
-                                         company_name: str = "Our Company",
-                                         panel_members: str = "Interview Panel",
-                                         job_title: str = "Position") -> Dict:
+    @staticmethod
+    def _render_custom_text(template_text: str, **values: object) -> str:
+        """Safely interpolate supported placeholders if present in custom templates."""
+        class _SafeDict(dict):
+            def __missing__(self, key: str) -> str:
+                return "{" + key + "}"
+
+        try:
+            return template_text.format_map(_SafeDict({k: "" if v is None else v for k, v in values.items()}))
+        except Exception:
+            return template_text
+
+    @staticmethod
+    def _finalize_email_results(results: Dict, empty_status: str = "failed") -> Dict:
+        """Compute aggregate delivery status from sent and failed email lists."""
+        if results["total_candidates"] == 0:
+            results["status"] = empty_status
+        elif results["failed_emails"] and results["emails_sent"]:
+            results["status"] = "partial_success"
+        elif results["emails_sent"] == results["total_candidates"]:
+            results["status"] = "success"
+        else:
+            results["status"] = "failed"
+        return results
+
+    async def send_interview_confirmation(
+        self,
+        scheduled_interviews: List[Dict],
+        interview_mode: str = "online",
+        location: str = None,
+        company_name: str = "Our Company",
+        panel_members: str = "Interview Panel",
+        job_title: str = "Position",
+        max_concurrency: int = 5,
+    ) -> Dict:
         """
-        Send REAL interview confirmation emails
-        
-        Args:
-            scheduled_interviews: From CalendarSchedulingAgent
-            interview_mode: "online" or "in_person"
-            location: Physical address (for in-person)
-            company_name: Company name
-            panel_members: Interview panel info
-            job_title: Job position title
+        5. Communication Agent - Sends email confirmations concurrently using templates.
+        Supports both test mode (logs only) and real email mode.
         """
         print(f"\n📧 SENDING REAL CONFIRMATION EMAILS")
         print(f"   Mode: {interview_mode}")
         print(f"   Company: {company_name}")
-        
+
         if interview_mode == "in_person" and location:
             print(f"   Location: {location}")
-        
-        # Get correct template
+
         template_key = "online" if interview_mode == "online" else "in_person"
         template = self.templates.get(template_key)
-        
         if not template:
             return {"error": f"Template {template_key} not found"}
-        
-        # Results tracking
+
         results = {
             "status": "started",
             "template_used": template_key,
             "total_candidates": len(scheduled_interviews),
             "emails_sent": 0,
             "failed_emails": [],
-            "sent_emails": []
+            "sent_emails": [],
         }
-        
-        # Check test mode
+
         test_mode = self.smtp_config.get("test_mode", False)
         if test_mode:
             print("   ⚠️ TEST MODE: Emails logged but not sent")
         else:
             print("   🚀 REAL MODE: Sending actual emails")
-        
-        # Send emails
-        for interview in scheduled_interviews:
-            candidate_email = interview.get("candidate_email", "").strip()
+
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _dispatch_one(interview: Dict) -> tuple[bool, Dict]:
+            candidate_email = (interview.get("candidate_email") or "").strip()
             candidate_name = interview.get("candidate_name", "Candidate")
-            
+
             if not candidate_email:
                 print(f"   ❌ No email for {candidate_name}")
-                results["failed_emails"].append({
-                    "candidate": candidate_name,
-                    "reason": "No email address"
-                })
-                continue
-            
+                return False, {"candidate": candidate_name, "reason": "No email address"}
+
             try:
-                # Prepare email content (honor explicit custom overrides if provided)
                 email_content = self._prepare_email_content(
                     template=template,
                     interview=interview,
@@ -172,66 +185,67 @@ class CommunicationAgent:
                     location=location,
                     company_name=company_name,
                     panel_members=panel_members,
-                    job_title=job_title
+                    job_title=job_title,
                 )
+                placeholder_vars = {
+                    "candidate_name": candidate_name,
+                    "job_title": job_title,
+                    "company_name": company_name,
+                    "interview_date": interview.get("interview_date", "TBD"),
+                    "interview_time": interview.get("interview_time", "TBD"),
+                    "duration_minutes": interview.get("duration_minutes", 60),
+                    "meeting_link": interview.get("meeting_link", ""),
+                    "location": location or "Online",
+                    "panel_members": panel_members,
+                }
                 if interview.get("custom_subject"):
-                    email_content["subject"] = interview["custom_subject"]
+                    email_content["subject"] = self._render_custom_text(interview["custom_subject"], **placeholder_vars)
                 if interview.get("custom_body"):
-                    email_content["body"] = interview["custom_body"]
-                
-                # Send or simulate email
+                    email_content["body"] = self._render_custom_text(interview["custom_body"], **placeholder_vars)
+
                 if test_mode:
-                    # Test mode - log only
                     print(f"   📨 [TEST] Would send to: {candidate_name} <{candidate_email}>")
                     print(f"   📝 Subject: {email_content['subject']}")
                     email_status = "test_mode"
                 else:
-                    # REAL email sending
-                    email_status = await self._send_real_email(
-                        to_email=candidate_email,
-                        subject=email_content['subject'],
-                        body=email_content['body']
-                    )
-                
-                # Track results
+                    async with semaphore:
+                        email_status = await self._send_real_email(
+                            to_email=candidate_email,
+                            subject=email_content["subject"],
+                            body=email_content["body"],
+                        )
+
                 if email_status in ["sent", "test_mode"]:
-                    results["emails_sent"] += 1
-                    results["sent_emails"].append({
+                    status_icon = "📝" if email_status == "test_mode" else "✅"
+                    print(f"   {status_icon} {candidate_name}")
+                    return True, {
                         "candidate": candidate_name,
                         "candidate_uid": interview.get("candidate_uid", ""),
                         "email": candidate_email,
                         "decision": "approved",
-                        "subject": email_content['subject'],
-                        "body": email_content['body'],
+                        "subject": email_content["subject"],
+                        "body": email_content["body"],
                         "scheduled_slot": f"{interview.get('interview_date', '')} {interview.get('interview_time', '')}".strip(),
                         "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "status": email_status
-                    })
-                    status_icon = "📝" if email_status == "test_mode" else "✅"
-                    print(f"   {status_icon} {candidate_name}")
-                else:
-                    results["failed_emails"].append({
-                        "candidate": candidate_name,
-                        "reason": email_status
-                    })
-                    print(f"   ❌ {candidate_name}: {email_status}")
-                    
+                        "status": email_status,
+                    }
+
+                print(f"   ❌ {candidate_name}: {email_status}")
+                return False, {"candidate": candidate_name, "reason": email_status}
             except Exception as e:
                 error_msg = str(e)
-                results["failed_emails"].append({
-                    "candidate": candidate_name,
-                    "reason": f"Exception: {error_msg}"
-                })
                 print(f"   ❌ Error for {candidate_name}: {error_msg}")
-        
-        # Final status
-        if results["failed_emails"] and results["emails_sent"]:
-            results["status"] = "partial_success"
-        elif results["emails_sent"] == results["total_candidates"]:
-            results["status"] = "success"
-        else:
-            results["status"] = "failed"
-        
+                return False, {"candidate": candidate_name, "reason": f"Exception: {error_msg}"}
+
+        outcomes = await asyncio.gather(*[_dispatch_one(iv) for iv in scheduled_interviews])
+        for ok, payload in outcomes:
+            if ok:
+                results["emails_sent"] += 1
+                results["sent_emails"].append(payload)
+            else:
+                results["failed_emails"].append(payload)
+
+        self._finalize_email_results(results, empty_status="success")
         print(f"   📊 Results: {results['emails_sent']} sent, {len(results['failed_emails'])} failed")
         return results
 
@@ -240,9 +254,10 @@ class CommunicationAgent:
         status_candidates: List[Dict],
         company_name: str = "Our Company",
         job_title: str = "Position",
+        max_concurrency: int = 5,
     ) -> Dict:
         """
-        6. Communication Agent - Status notifications for REJECT / HOLD decisions.
+        6. Communication Agent - Concurrent status notifications for REJECT / HOLD decisions.
         """
         defaults = self._get_default_templates()
         test_mode = self.smtp_config.get("test_mode", True)
@@ -255,7 +270,9 @@ class CommunicationAgent:
             "failed_emails": [],
         }
 
-        for candidate in status_candidates:
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _dispatch_status(candidate: Dict) -> tuple[bool, Dict]:
             decision = (candidate.get("decision") or "").upper()
             template_key = "rejected" if decision == "REJECT" else "hold"
             template = self.templates.get(template_key) or defaults[template_key]
@@ -263,25 +280,44 @@ class CommunicationAgent:
             name = candidate.get("candidate_name", "Candidate")
             email = (candidate.get("candidate_email") or "").strip()
             if not email:
-                results["failed_emails"].append({
+                return False, {
                     "candidate": name,
                     "candidate_uid": candidate.get("candidate_uid"),
                     "decision": decision,
                     "reason": "No email address",
-                })
-                continue
+                }
 
-            subject = candidate.get("custom_subject") or template["subject"].format(job_title=job_title, company_name=company_name)
-            body = candidate.get("custom_body") or template["body"].format(candidate_name=name, job_title=job_title, company_name=company_name)
+            raw_custom_subject = candidate.get("custom_subject")
+            raw_custom_body = candidate.get("custom_body")
+            subject = (
+                self._render_custom_text(
+                    raw_custom_subject,
+                    candidate_name=name,
+                    job_title=job_title,
+                    company_name=company_name,
+                )
+                if raw_custom_subject
+                else template["subject"].format(job_title=job_title, company_name=company_name)
+            )
+            body = (
+                self._render_custom_text(
+                    raw_custom_body,
+                    candidate_name=name,
+                    job_title=job_title,
+                    company_name=company_name,
+                )
+                if raw_custom_body
+                else template["body"].format(candidate_name=name, job_title=job_title, company_name=company_name)
+            )
 
             if test_mode:
                 email_status = "test_mode"
             else:
-                email_status = await self._send_real_email(to_email=email, subject=subject, body=body)
+                async with semaphore:
+                    email_status = await self._send_real_email(to_email=email, subject=subject, body=body)
 
             if email_status in ("sent", "test_mode"):
-                results["emails_sent"] += 1
-                results["sent_emails"].append({
+                return True, {
                     "candidate": name,
                     "candidate_uid": candidate.get("candidate_uid"),
                     "email": email,
@@ -290,24 +326,24 @@ class CommunicationAgent:
                     "body": body,
                     "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "status": email_status,
-                })
-            else:
-                results["failed_emails"].append({
-                    "candidate": name,
-                    "candidate_uid": candidate.get("candidate_uid"),
-                    "decision": decision,
-                    "reason": email_status,
-                })
+                }
 
-        if results["total_candidates"] == 0:
-            results["status"] = "skipped"
-        elif results["failed_emails"] and results["emails_sent"]:
-            results["status"] = "partial_success"
-        elif results["emails_sent"] == results["total_candidates"]:
-            results["status"] = "success"
-        else:
-            results["status"] = "failed"
-        return results
+            return False, {
+                "candidate": name,
+                "candidate_uid": candidate.get("candidate_uid"),
+                "decision": decision,
+                "reason": email_status,
+            }
+
+        outcomes = await asyncio.gather(*[_dispatch_status(c) for c in status_candidates])
+        for ok, payload in outcomes:
+            if ok:
+                results["emails_sent"] += 1
+                results["sent_emails"].append(payload)
+            else:
+                results["failed_emails"].append(payload)
+
+        return self._finalize_email_results(results, empty_status="skipped")
     
     def _prepare_email_content(self, 
                               template: Dict, 
@@ -378,20 +414,18 @@ class CommunicationAgent:
             if not smtp_username or not smtp_password:
                 return "SMTP credentials not configured"
             
-            # Connect and send
-            context = ssl.create_default_context()
-            
-            with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
-                server.ehlo()
-                if self.use_tls:
-                    server.starttls(context=context)
+            # Offload blocking SMTP I/O to worker thread so concurrent dispatches don't stall the event loop
+            def _smtp_send() -> None:
+                context = ssl.create_default_context()
+                with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
                     server.ehlo()
-                
-                # Login with credentials
-                server.login(smtp_username, smtp_password)
-                
-                # Send email
-                server.send_message(msg)
+                    if self.use_tls:
+                        server.starttls(context=context)
+                        server.ehlo()
+                    server.login(smtp_username, smtp_password)
+                    server.send_message(msg)
+
+            await asyncio.to_thread(_smtp_send)
             
             return "sent"
             

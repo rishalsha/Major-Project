@@ -7,22 +7,23 @@ import {
   getStoredToken,
   setStoredToken,
   startBackendWorkflowAsync,
-  submitIncrementalDecision,
+  submitBatchDecisions,
   subscribeWorkflowEvents,
 } from './api/hireiqApi';
 import { mapBootstrapToFrontendState } from './api/mappers';
 import { AuditLogView } from './components/AuditLogView';
 import { AuthModal } from './components/AuthModal';
+import { BatchDecisionConfirmPayload, BatchDecisionModal } from './components/BatchDecisionModal';
 import { CandidatesView } from './components/CandidatesView';
 import { DashboardView } from './components/DashboardView';
-import { DecisionEmailModal } from './components/DecisionEmailModal';
 import { JobsView } from './components/JobsView';
 import { NewRunModal } from './components/NewRunModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { WorkflowGraphView } from './components/WorkflowGraphView';
 import {
-  advanceWorkflowTick,
+  advanceLiveFlowTick,
+  applyLiveWorkflowEvent,
   createInitialWorkflowState,
 } from './engine/workflowEngine';
 import {
@@ -33,7 +34,6 @@ import {
   LiveBackgroundEvent,
   NavSection,
   UploadedResumeFile,
-  WorkflowBranchConfig,
   WorkflowRunState,
 } from './types/hireiq';
 
@@ -61,16 +61,33 @@ export default function App() {
 
   const [newRunOpen, setNewRunOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
   const [backendHealthy, setBackendHealthy] = useState(false);
   const [currentUser, setCurrentUser] = useState<BackendUser | null>(null);
   const [isLaunchingRun, setIsLaunchingRun] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [pendingRunDrafts, setPendingRunDrafts] = useState<
+    Record<
+      string,
+      {
+        title: string;
+        department: string;
+        location: string;
+        description: string;
+        icalUrl?: string;
+        interviewMode: 'online' | 'in_person';
+        files: UploadedResumeFile[];
+        rawFiles: File[];
+      }
+    >
+  >({});
   const [isSubmittingDecision, setIsSubmittingDecision] = useState(false);
   const [liveBgEvents, setLiveBgEvents] = useState<LiveBackgroundEvent[]>([]);
   const [isLiveStreaming, setIsLiveStreaming] = useState(false);
   const sseCleanupRef = useRef<(() => void) | null>(null);
-  const [decisionDraft, setDecisionDraft] = useState<{
-    candidate: Candidate;
-    decision: 'approved' | 'rejected';
+  const [batchDraft, setBatchDraft] = useState<{
+    approvedIds: string[];
+    rejectedIds: string[];
   } | null>(null);
 
   const [workflowsByJob, setWorkflowsByJob] = useState<Record<string, WorkflowRunState>>({});
@@ -102,16 +119,29 @@ export default function App() {
         if (cancelled) return;
         setBackendHealthy(true);
         if (getStoredToken()) {
-          const me = await fetchCurrentUser();
-          if (cancelled) return;
-          setCurrentUser(me.user);
-          await hydrateFromBackend();
+          try {
+            const me = await fetchCurrentUser();
+            if (cancelled) return;
+            setCurrentUser(me.user);
+            await hydrateFromBackend();
+          } catch {
+            if (!cancelled) {
+              setStoredToken(null);
+              setCurrentUser(null);
+              setAuthModalOpen(true);
+            }
+          }
         } else {
           setAuthModalOpen(true);
         }
       } catch {
         if (!cancelled) {
           setBackendHealthy(false);
+          setAuthModalOpen(true);
+        }
+      } finally {
+        if (!cancelled) {
+          setAuthReady(true);
         }
       }
     })();
@@ -155,106 +185,10 @@ export default function App() {
     return workflowsByJob[activeJob.id] ?? createInitialWorkflowState(activeJob.id);
   }, [workflowsByJob, activeJob]);
 
-  // Optional animation playback for inspecting a graph step-by-step
-  useEffect(() => {
-    if (
-      !activeJob ||
-      !activeWorkflow ||
-      !activeWorkflow.isPlaying ||
-      activeWorkflow.awaitingRecruiterDecision ||
-      activeWorkflow.completed
-    ) {
-      return;
-    }
-
-    const baseIntervalMs = 260;
-    const intervalMs = Math.max(60, Math.round(baseIntervalMs / activeWorkflow.speedMultiplier));
-
-    const timer = window.setInterval(() => {
-      setWorkflowsByJob((prev) => {
-        const current = prev[activeJob.id];
-        if (!current || !current.isPlaying || current.awaitingRecruiterDecision || current.completed) {
-          return prev;
-        }
-        const next = advanceWorkflowTick(current, activeJob, activeJobCandidates);
-        return {
-          ...prev,
-          [activeJob.id]: next,
-        };
-      });
-    }, intervalMs);
-
-    return () => window.clearInterval(timer);
-  }, [activeJob, activeJobCandidates, activeWorkflow]);
-
   const pendingDecisionsCount = useMemo(
     () => candidates.filter((c) => c.decision === 'pending').length,
     [candidates]
   );
-
-  const handleTogglePlay = () => {
-    if (!activeJob) return;
-    setWorkflowsByJob((prev) => {
-      const curr = prev[activeJob.id] ?? createInitialWorkflowState(activeJob.id);
-      return {
-        ...prev,
-        [activeJob.id]: { ...curr, isPlaying: !curr.isPlaying },
-      };
-    });
-  };
-
-  const handleStepForward = () => {
-    if (!activeJob) return;
-    setWorkflowsByJob((prev) => {
-      const curr = prev[activeJob.id] ?? createInitialWorkflowState(activeJob.id);
-      return {
-        ...prev,
-        [activeJob.id]: advanceWorkflowTick(
-          { ...curr, isPlaying: false },
-          activeJob,
-          activeJobCandidates
-        ),
-      };
-    });
-  };
-
-  const handleResetWorkflow = () => {
-    if (!activeJob) return;
-    setWorkflowsByJob((prev) => {
-      const curr = prev[activeJob.id];
-      return {
-        ...prev,
-        [activeJob.id]: createInitialWorkflowState(
-          activeJob.id,
-          curr?.branchConfig,
-          true
-        ),
-      };
-    });
-  };
-
-  const handleSetSpeed = (speed: 1 | 2 | 4) => {
-    if (!activeJob) return;
-    setWorkflowsByJob((prev) => {
-      const curr = prev[activeJob.id] ?? createInitialWorkflowState(activeJob.id);
-      return {
-        ...prev,
-        [activeJob.id]: { ...curr, speedMultiplier: speed },
-      };
-    });
-  };
-
-  const handleUpdateBranchConfig = (patch: Partial<WorkflowBranchConfig>) => {
-    if (!activeJob) return;
-    setWorkflowsByJob((prev) => {
-      const curr = prev[activeJob.id] ?? createInitialWorkflowState(activeJob.id);
-      const nextConfig: WorkflowBranchConfig = { ...curr.branchConfig, ...patch };
-      return {
-        ...prev,
-        [activeJob.id]: createInitialWorkflowState(activeJob.id, nextConfig, true),
-      };
-    });
-  };
 
   const handleOpenNewRun = () => {
     if (!currentUser) {
@@ -264,7 +198,7 @@ export default function App() {
     setNewRunOpen(true);
   };
 
-  const handleLaunchNewRun = async (payload: {
+  const handleLaunchNewRun = (payload: {
     title: string;
     department: string;
     location: string;
@@ -285,6 +219,62 @@ export default function App() {
       throw new Error('At least one real resume file is required.');
     }
 
+    const draftId = `draft-${Date.now()}`;
+    const draftJob: JobPosting = {
+      id: draftId,
+      title: payload.title,
+      department: payload.department,
+      location: payload.location,
+      employmentType: 'Full-Time',
+      createdAt: formatNowStamp().slice(0, 10),
+      status: 'screening',
+      description: payload.description,
+      uploadedResumesCount: payload.files.length,
+      validResumesCount: payload.files.filter((f) => f.valid).length,
+      duplicatesRemoved: payload.files.filter((f) => !f.valid && f.issue?.toLowerCase().includes('duplicate')).length,
+      fairnessPassRate: 100,
+      weights: [
+        { criterion: 'Required Skills Alignment', weight: 30, mustHave: true },
+        { criterion: 'Relevant Experience Fit', weight: 25, mustHave: true },
+        { criterion: 'Resume Quality', weight: 25, mustHave: false },
+        { criterion: 'Background Verification', weight: 20, mustHave: false },
+      ],
+    };
+
+    const initialIdleState = createInitialWorkflowState(
+      draftId,
+      { verificationNeeded: true, qualityGateFlagged: false, slotRequiresReschedule: false },
+      false
+    );
+    initialIdleState.nodes.start_ui = {
+      ...initialIdleState.nodes.start_ui,
+      status: 'idle',
+      progress: 0,
+      outputSummary: 'Staged and ready. Click START: Recruiter UI to launch pipeline.',
+    };
+
+    setPendingRunDrafts((prev) => ({ ...prev, [draftId]: payload }));
+    setJobs((prev) => [draftJob, ...prev]);
+    setWorkflowsByJob((prev) => ({ ...prev, [draftId]: initialIdleState }));
+    setLaunchError(null);
+    setLiveBgEvents([]);
+    setActiveJobId(draftId);
+    setActiveSection('workflow');
+  };
+
+  const handleStartStagedRun = async (draftId: string) => {
+    const payload = pendingRunDrafts[draftId];
+    if (!payload || isLaunchingRun) return;
+    if (!backendHealthy) {
+      setLaunchError('FastAPI backend is offline. Start uvicorn api.server:app on port 8000.');
+      return;
+    }
+    if (!currentUser) {
+      setAuthModalOpen(true);
+      return;
+    }
+
+    setLaunchError(null);
     setIsLaunchingRun(true);
     setLiveBgEvents([]);
     if (sseCleanupRef.current) {
@@ -326,21 +316,77 @@ export default function App() {
         ],
       };
 
-      setJobs((prev) => [liveJob, ...prev]);
-      setWorkflowsByJob((prev) => ({
-        ...prev,
-        [started.run_id]: createInitialWorkflowState(
+      const initialLiveState = applyLiveWorkflowEvent(
+        createInitialWorkflowState(
           started.run_id,
           { verificationNeeded: true, qualityGateFlagged: false, slotRequiresReschedule: false },
           false
         ),
-      }));
+        { node_id: 'orchestrator', event_type: 'node_started' }
+      );
+
+      setPendingRunDrafts((prev) => {
+        const next = { ...prev };
+        delete next[draftId];
+        return next;
+      });
+      setJobs((prev) => [liveJob, ...prev.filter((j) => j.id !== draftId)]);
+      setWorkflowsByJob((prev) => {
+        const next = { ...prev };
+        delete next[draftId];
+        next[started.run_id] = initialLiveState;
+        return next;
+      });
       setActiveJobId(started.run_id);
       setActiveSection('workflow');
       setIsLiveStreaming(true);
 
-      sseCleanupRef.current = subscribeWorkflowEvents(started.run_id, {
+      const eventQueue: any[] = [];
+      let statusReceived = false;
+      let disposed = false;
+      let tickStep = 0;
+
+      const drainTimer = window.setInterval(async () => {
+        if (disposed) return;
+        tickStep += 1;
+
+        // Apply one queued real backend SSE event every 2 ticks (~160ms) so fast steps propagate visibly
+        const nextEvt = eventQueue.length > 0 && tickStep % 2 === 0 ? eventQueue.shift() : null;
+        if (nextEvt) {
+          setWorkflowsByJob((prev) => {
+            const curr = prev[started.run_id];
+            if (!curr) return prev;
+            return {
+              ...prev,
+              [started.run_id]: applyLiveWorkflowEvent(advanceLiveFlowTick(curr), nextEvt),
+            };
+          });
+        } else {
+          setWorkflowsByJob((prev) => {
+            const curr = prev[started.run_id];
+            if (!curr) return prev;
+            const next = advanceLiveFlowTick(curr);
+            return next === curr ? prev : { ...prev, [started.run_id]: next };
+          });
+        }
+
+        if (statusReceived && eventQueue.length === 0) {
+          window.clearInterval(drainTimer);
+          window.setTimeout(async () => {
+            if (disposed) return;
+            setIsLiveStreaming(false);
+            try {
+              await hydrateFromBackend(started.run_id);
+            } catch {
+              // ignore refresh errors
+            }
+          }, 180);
+        }
+      }, 80);
+
+      const unsub = subscribeWorkflowEvents(started.run_id, {
         onEvent: (evt) => {
+          eventQueue.push(evt);
           if (evt.stage === 'background_verification') {
             setLiveBgEvents((prev) => [
               {
@@ -366,93 +412,67 @@ export default function App() {
               },
               ...prev,
             ]);
-
-            setWorkflowsByJob((prev) => {
-              const curr = prev[started.run_id];
-              if (!curr) return prev;
-              const bgStatus = evt.event_type === 'node_completed' ? 'completed' : 'running';
-              return {
-                ...prev,
-                [started.run_id]: {
-                  ...curr,
-                  nodes: {
-                    ...curr.nodes,
-                    background_verification: {
-                      ...curr.nodes.background_verification,
-                      status: bgStatus,
-                      progress: bgStatus === 'completed' ? 100 : 65,
-                      outputSummary: evt.summary || curr.nodes.background_verification.outputSummary,
-                    },
-                  },
-                },
-              };
-            });
-          } else if (evt.node_id && evt.event_type === 'node_completed') {
-            setWorkflowsByJob((prev) => {
-              const curr = prev[started.run_id];
-              if (!curr || !curr.nodes[evt.node_id as keyof typeof curr.nodes]) return prev;
-              const nodeKey = evt.node_id as keyof typeof curr.nodes;
-              return {
-                ...prev,
-                [started.run_id]: {
-                  ...curr,
-                  nodes: {
-                    ...curr.nodes,
-                    [nodeKey]: {
-                      ...curr.nodes[nodeKey],
-                      status: 'completed',
-                      progress: 100,
-                    },
-                  },
-                },
-              };
-            });
           }
         },
-        onStatus: async () => {
-          setIsLiveStreaming(false);
-          try {
-            await hydrateFromBackend(started.run_id);
-          } catch {
-            // ignore refresh errors
-          }
+        onStatus: () => {
+          statusReceived = true;
         },
         onError: () => {
-          setIsLiveStreaming(false);
+          statusReceived = true;
         },
       });
+
+      sseCleanupRef.current = () => {
+        disposed = true;
+        window.clearInterval(drainTimer);
+        unsub();
+      };
+    } catch (err: any) {
+      setLaunchError(err?.message || 'Failed to launch hiring workflow.');
     } finally {
       setIsLaunchingRun(false);
     }
   };
 
-  const handleConfirmDecisionEmail = async (payload: {
-    candidateId: string;
-    decision: 'approved' | 'rejected';
-    subject: string;
-    body: string;
-    scheduledSlot?: string;
-    navigateToWorkflow: boolean;
-  }) => {
-    const target = candidates.find((c) => c.id === payload.candidateId);
-    if (!target) return;
-    const job = jobs.find((j) => j.id === target.jobId) ?? activeJob;
-    if (!job?.runId || !target.candidateUid) {
-      throw new Error('Missing backend run ID or candidate UID for this candidate.');
+  const handleConfirmBatchDecision = async (payload: BatchDecisionConfirmPayload) => {
+    const job = activeJob;
+    if (!job?.runId) {
+      throw new Error('Missing backend run ID for this job.');
     }
+
+    const candidateById = new Map(activeJobCandidates.map((c) => [c.id, c]));
+    const decisions = [
+      ...payload.approvedIds
+        .map((id) => candidateById.get(id))
+        .filter((c): c is Candidate => Boolean(c?.candidateUid))
+        .map((c) => ({
+          candidate_uid: c.candidateUid as string,
+          decision: 'APPROVE INTERVIEW' as const,
+          subject: payload.inviteSubject,
+          body: payload.inviteBody,
+        })),
+      ...payload.rejectedIds
+        .map((id) => candidateById.get(id))
+        .filter((c): c is Candidate => Boolean(c?.candidateUid))
+        .map((c) => ({
+          candidate_uid: c.candidateUid as string,
+          decision: 'REJECT' as const,
+          subject: payload.rejectSubject,
+          body: payload.rejectBody,
+        })),
+    ];
+
+    if (decisions.length === 0) return;
 
     setIsSubmittingDecision(true);
     try {
-      await submitIncrementalDecision({
+      await submitBatchDecisions({
         runId: job.runId,
-        candidateUid: target.candidateUid,
-        decision: payload.decision === 'approved' ? 'APPROVE INTERVIEW' : 'REJECT',
-        selectedSlot: payload.scheduledSlot,
-        subject: payload.subject,
-        body: payload.body,
+        decisions,
+        autoConfirmSlots: true,
       });
       await hydrateFromBackend(job.id);
-      setDecisionDraft(null);
+      setBatchDraft(null);
       if (payload.navigateToWorkflow) {
         setActiveJobId(job.id);
         setActiveSection('workflow');
@@ -460,17 +480,6 @@ export default function App() {
     } finally {
       setIsSubmittingDecision(false);
     }
-  };
-
-  const handleQuickDecisionFromGraph = (branch: 'approve' | 'reject') => {
-    const candidate =
-      activeJobCandidates.find((c) => c.decision === 'pending') ??
-      activeJobCandidates[0];
-    if (!candidate) return;
-    setDecisionDraft({
-      candidate,
-      decision: branch === 'approve' ? 'approved' : 'rejected',
-    });
   };
 
   const renderEmptyPipelinePrompt = (heading: string, subtitle: string) => (
@@ -500,6 +509,32 @@ export default function App() {
       </div>
     </div>
   );
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-100 text-slate-700 flex items-center justify-center p-4">
+        <p className="text-sm font-medium">Checking HireIQ session...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen bg-slate-100">
+        <AuthModal
+          open
+          required
+          backendOffline={!backendHealthy}
+          onAuthenticated={async (user) => {
+            setCurrentUser(user);
+            setBackendHealthy(true);
+            setAuthModalOpen(false);
+            await hydrateFromBackend();
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
@@ -577,13 +612,11 @@ export default function App() {
                 workflow={activeWorkflow}
                 liveBgEvents={liveBgEvents}
                 isLiveStreaming={isLiveStreaming}
-                onTogglePlay={handleTogglePlay}
-                onStepForward={handleStepForward}
-                onResetWorkflow={handleResetWorkflow}
-                onSetSpeed={handleSetSpeed}
-                onUpdateBranchConfig={handleUpdateBranchConfig}
+                canStartRun={Boolean(pendingRunDrafts[activeJob.id])}
+                isStartingRun={isLaunchingRun}
+                startError={launchError}
+                onStartRun={() => handleStartStagedRun(activeJob.id)}
                 onGoToCandidates={() => setActiveSection('candidates')}
-                onQuickSimulateDecision={handleQuickDecisionFromGraph}
               />
             ) : (
               renderEmptyPipelinePrompt(
@@ -599,8 +632,8 @@ export default function App() {
                 candidates={activeJobCandidates}
                 emails={emails}
                 initialSelectedCandidateId={focusedCandidateId}
-                onStartDecision={(candidate, decision) =>
-                  setDecisionDraft({ candidate, decision })
+                onProceedBatchDecisions={(approvedIds, rejectedIds) =>
+                  setBatchDraft({ approvedIds, rejectedIds })
                 }
                 onViewWorkflow={() => setActiveSection('workflow')}
               />
@@ -625,15 +658,20 @@ export default function App() {
         onLaunchRun={handleLaunchNewRun}
       />
 
-      {/* Accept / Reject Email Dispatch Modal */}
+      {/* Batch Accept / Reject Email Dispatch Modal */}
       {activeJob && (
-        <DecisionEmailModal
-          candidate={decisionDraft?.candidate ?? null}
+        <BatchDecisionModal
+          open={Boolean(batchDraft)}
           job={activeJob}
-          decision={decisionDraft?.decision ?? null}
+          approvedCandidates={activeJobCandidates.filter((c) =>
+            batchDraft?.approvedIds.includes(c.id)
+          )}
+          rejectedCandidates={activeJobCandidates.filter((c) =>
+            batchDraft?.rejectedIds.includes(c.id)
+          )}
           isSubmitting={isSubmittingDecision}
-          onClose={() => setDecisionDraft(null)}
-          onConfirmSend={handleConfirmDecisionEmail}
+          onClose={() => setBatchDraft(null)}
+          onConfirmSend={handleConfirmBatchDecision}
         />
       )}
 

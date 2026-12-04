@@ -1,15 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
-  Check,
   CheckCircle2,
   Globe,
   Loader2,
-  Pause,
-  Play,
-  RotateCcw,
+  MousePointerClick,
   ShieldCheck,
-  StepForward,
+  UserCheck,
   X,
 } from 'lucide-react';
 import {
@@ -25,7 +23,6 @@ import {
   Candidate,
   JobPosting,
   LiveBackgroundEvent,
-  WorkflowBranchConfig,
   WorkflowEdgeDefinition,
   WorkflowNodeDefinition,
   WorkflowNodeId,
@@ -38,13 +35,11 @@ interface WorkflowGraphViewProps {
   workflow: WorkflowRunState;
   liveBgEvents?: LiveBackgroundEvent[];
   isLiveStreaming?: boolean;
-  onTogglePlay: () => void;
-  onStepForward: () => void;
-  onResetWorkflow: () => void;
-  onSetSpeed: (speed: 1 | 2 | 4) => void;
-  onUpdateBranchConfig: (patch: Partial<WorkflowBranchConfig>) => void;
+  canStartRun?: boolean;
+  isStartingRun?: boolean;
+  startError?: string | null;
+  onStartRun?: () => void;
   onGoToCandidates: () => void;
-  onQuickSimulateDecision: (branch: 'approve' | 'reject') => void;
 }
 
 
@@ -214,15 +209,41 @@ export function WorkflowGraphView({
   workflow,
   liveBgEvents = [],
   isLiveStreaming = false,
-  onTogglePlay,
-  onStepForward,
-  onResetWorkflow,
-  onSetSpeed,
-  onUpdateBranchConfig,
+  canStartRun = false,
+  isStartingRun = false,
+  startError = null,
+  onStartRun,
   onGoToCandidates,
-  onQuickSimulateDecision,
 }: WorkflowGraphViewProps) {
   const [pinnedNodeId, setPinnedNodeId] = useState<WorkflowNodeId | null>(null);
+  const [showStartHint, setShowStartHint] = useState(false);
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const lastAutoPoppedJobRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setShowStartHint(false);
+    if (!canStartRun || isStartingRun || isLiveStreaming) return;
+    const timer = window.setTimeout(() => {
+      setShowStartHint(true);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [canStartRun, isStartingRun, isLiveStreaming, job.id]);
+
+  // Automatically pop up the review modal when the workflow pauses for Manual / Human Recruiter review
+  useEffect(() => {
+    if (!workflow.awaitingRecruiterDecision) {
+      setReviewModalOpen(false);
+      if (lastAutoPoppedJobRef.current === job.id) {
+        lastAutoPoppedJobRef.current = null;
+      }
+      return;
+    }
+    if (canStartRun || isStartingRun || isLiveStreaming) return;
+    if (lastAutoPoppedJobRef.current !== job.id) {
+      lastAutoPoppedJobRef.current = job.id;
+      setReviewModalOpen(true);
+    }
+  }, [workflow.awaitingRecruiterDecision, canStartRun, isStartingRun, isLiveStreaming, job.id]);
 
   const syncProgress = getSyncBranchProgress(workflow);
 
@@ -378,7 +399,20 @@ export function WorkflowGraphView({
     const cx = x + node.width / 2;
     const cy = y + node.height / 2;
 
-    const handleSelect = () => setPinnedNodeId(node.id);
+    const isReviewNode =
+      node.id === 'manual_review_queue' ||
+      node.id === 'human_recruiter_review' ||
+      node.id === 'recruiter_decision';
+
+    const handleSelect = () => {
+      setPinnedNodeId(node.id);
+      if (
+        isReviewNode &&
+        (workflow.awaitingRecruiterDecision || rt.status === 'flagged' || rt.status === 'paused_human')
+      ) {
+        setReviewModalOpen(true);
+      }
+    };
 
     // Decision diamond shape
     if (node.kind === 'decision') {
@@ -509,23 +543,70 @@ export function WorkflowGraphView({
     // Standard rectangular / capsule node
     const radius = node.kind === 'terminal' ? 32 : 10;
     const isSync = node.id === 'sync_join';
+    const isClickableStart = node.id === 'start_ui' && canStartRun && !isStartingRun;
+
+    const handleNodeAction = () => {
+      if (isClickableStart && onStartRun) {
+        setShowStartHint(false);
+        onStartRun();
+        return;
+      }
+      handleSelect();
+    };
 
     return (
       <g
         key={node.id}
         role="button"
         tabIndex={0}
-        aria-label={`${node.title} — ${rt.status}`}
-        onClick={handleSelect}
+        aria-label={isClickableStart ? 'Start workflow — click to launch pipeline' : `${node.title} — ${rt.status}`}
+        onClick={handleNodeAction}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            handleSelect();
+            handleNodeAction();
           }
         }}
         className="cursor-pointer focus:outline-none"
       >
-        {isSelected && (
+        {isClickableStart && (
+          <>
+            <rect
+              x={x - 6}
+              y={y - 6}
+              width={node.width + 12}
+              height={node.height + 12}
+              rx={radius + 5}
+              fill="none"
+              stroke={showStartHint ? '#2563eb' : '#60a5fa'}
+              strokeWidth={showStartHint ? 3 : 2}
+              className={showStartHint ? 'animate-pulse' : undefined}
+            />
+            {showStartHint && (
+              <g transform={`translate(${x + node.width + 14}, ${cy})`}>
+                <polygon points="0,-5 0,5 -6,0" fill="#1d4ed8" />
+                <rect
+                  x={0}
+                  y={-13}
+                  width={154}
+                  height={26}
+                  rx={6}
+                  fill="#1d4ed8"
+                />
+                <text
+                  x={77}
+                  y={3.5}
+                  textAnchor="middle"
+                  fill="#ffffff"
+                  className="font-sans text-[10.5px] font-semibold select-none"
+                >
+                  Click START to begin
+                </text>
+              </g>
+            )}
+          </>
+        )}
+        {isSelected && !isClickableStart && (
           <rect
             x={x - 4}
             y={y - 4}
@@ -544,9 +625,9 @@ export function WorkflowGraphView({
           width={node.width}
           height={node.height}
           rx={radius}
-          fill={palette.fill}
-          stroke={palette.stroke}
-          strokeWidth={rt.status === 'running' ? 2.5 : 1.75}
+          fill={isClickableStart ? '#eff6ff' : palette.fill}
+          stroke={isClickableStart ? '#2563eb' : palette.stroke}
+          strokeWidth={isClickableStart || rt.status === 'running' ? 2.5 : 1.75}
         />
 
         <foreignObject x={x + 10} y={y + 6} width={node.width - 20} height={node.height - 12}>
@@ -634,119 +715,72 @@ export function WorkflowGraphView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Play / Pause / Step / Reset */}
-          <div className="inline-flex items-center bg-white border border-slate-200 rounded-lg p-1 gap-1">
+          {isStartingRun || isLiveStreaming ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>{isStartingRun ? 'Launching Pipeline...' : 'Executing Real Pipeline...'}</span>
+            </span>
+          ) : canStartRun ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg">
+              <MousePointerClick className="h-3.5 w-3.5" />
+              <span>Click START node to begin</span>
+            </span>
+          ) : workflow.awaitingRecruiterDecision ? (
             <button
               type="button"
-              onClick={onTogglePlay}
-              disabled={workflow.awaitingRecruiterDecision || workflow.completed}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap"
+              onClick={onGoToCandidates}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
             >
-              {workflow.isPlaying ? (
-                <>
-                  <Pause className="h-3.5 w-3.5" />
-                  <span>Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5" />
-                  <span>{workflow.stepCount === 0 ? 'Start' : 'Resume'}</span>
-                </>
-              )}
+              <span>Review Candidates ({candidates.filter((c) => c.decision === 'pending').length} pending)</span>
+              <ArrowRight className="h-3.5 w-3.5" />
             </button>
-
-            <button
-              type="button"
-              onClick={onStepForward}
-              disabled={workflow.awaitingRecruiterDecision || workflow.completed}
-              aria-label="Step workflow forward"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:text-slate-300 rounded-md transition-colors whitespace-nowrap"
-            >
-              <StepForward className="h-3.5 w-3.5" />
-              <span>Step</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onResetWorkflow}
-              aria-label="Restart workflow from beginning"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Replay</span>
-            </button>
-          </div>
-
-          {/* Speed Selector */}
-          <div
-            role="group"
-            aria-label="Simulation speed"
-            className="inline-flex items-center bg-slate-100 p-1 rounded-lg gap-0.5"
-          >
-            {([1, 2, 4] as const).map((spd) => (
-              <button
-                key={spd}
-                type="button"
-                onClick={() => onSetSpeed(spd)}
-                className={`px-2.5 py-1.5 font-mono text-xs font-medium rounded-md transition-colors tabular-nums ${
-                  workflow.speedMultiplier === spd
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {spd}x
-              </button>
-            ))}
-          </div>
+          ) : workflow.completed ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+              <span>Run Completed</span>
+            </span>
+          ) : null}
         </div>
       </div>
 
-      {/* Conditional Branch Toggles Bar */}
+      {/* Actual Execution Branches & Legend Bar */}
       <div className="bg-white border border-slate-200 rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
-        <div className="flex flex-wrap items-center gap-5">
-          <span className="font-semibold text-slate-700">Conditional Routing Branches:</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="font-semibold text-slate-700 mr-1">Actual Pipeline Route:</span>
 
-          <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
-            <input
-              type="checkbox"
-              checked={workflow.branchConfig.verificationNeeded}
-              onChange={(e) =>
-                onUpdateBranchConfig({ verificationNeeded: e.target.checked })
-              }
-              className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-            />
-            <span>Verification needed (Agent 3)</span>
-          </label>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium ${
+              workflow.branchConfig.verificationNeeded
+                ? 'bg-blue-50 border-blue-200 text-blue-800'
+                : 'bg-slate-50 border-slate-200 text-slate-600'
+            }`}
+          >
+            Background Verification (Agent 3):{' '}
+            {workflow.branchConfig.verificationNeeded ? 'Executed' : 'Skipped'}
+          </span>
 
-          <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
-            <input
-              type="checkbox"
-              checked={workflow.branchConfig.qualityGateFlagged}
-              onChange={(e) =>
-                onUpdateBranchConfig({ qualityGateFlagged: e.target.checked })
-              }
-              className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
-            />
-            <span>Fairness flag (Manual Review Queue)</span>
-          </label>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium ${
+              workflow.branchConfig.qualityGateFlagged
+                ? 'bg-amber-50 border-amber-200 text-amber-800'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+          >
+            Fairness Gate:{' '}
+            {workflow.branchConfig.qualityGateFlagged ? 'Manual Review Queue' : 'Passed'}
+          </span>
 
-          <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700">
-            <input
-              type="checkbox"
-              checked={workflow.branchConfig.slotRequiresReschedule}
-              onChange={(e) =>
-                onUpdateBranchConfig({ slotRequiresReschedule: e.target.checked })
-              }
-              className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
-            />
-            <span>Simulate slot reschedule loop</span>
-          </label>
+          {workflow.branchConfig.slotRequiresReschedule && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium bg-amber-50 border-amber-200 text-amber-800">
+              Slot Reschedule Loop: Triggered
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-4 text-slate-500 font-mono">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-4 h-1.5 rounded-full bg-blue-600 inline-block" />
-            Propagating
+            Active / Propagating
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-4 h-1.5 rounded-full bg-emerald-600 inline-block" />
@@ -759,46 +793,28 @@ export function WorkflowGraphView({
         </div>
       </div>
 
-      {/* Human-in-the-Loop Pause Action Banner */}
-      {workflow.awaitingRecruiterDecision && (
+      {/* Error or Staged Start Hint Banner */}
+      {startError && (
+        <div
+          role="alert"
+          className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-5 py-3 text-xs font-medium"
+        >
+          {startError}
+        </div>
+      )}
+
+      {canStartRun && showStartHint && !isStartingRun && (
         <div
           role="status"
-          className="bg-amber-50 border border-amber-300 rounded-xl px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+          className="bg-blue-50 border border-blue-300 rounded-xl px-5 py-3.5 flex items-center justify-between gap-3 text-xs text-blue-950"
         >
-          <div>
-            <div className="font-display text-sm font-bold text-amber-950">
-              Workflow Paused at Human Recruiter Decision Gate
-            </div>
-            <p className="text-xs text-amber-900 mt-0.5">
-              All Phase 1 evaluation agents and fairness audits are complete for{' '}
-              <span className="font-semibold">{candidates.length} ranked applicants</span>. Open the Candidate Studio to review explanations and click Accept (✓) or Reject (✗), or trigger a Phase 2 path directly.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onGoToCandidates}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
-            >
-              <span>Review Ranked Candidates</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onQuickSimulateDecision('approve')}
-              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-emerald-800 bg-white border border-emerald-300 hover:bg-emerald-50 rounded-lg transition-colors whitespace-nowrap"
-            >
-              <Check className="h-3.5 w-3.5" />
-              <span>Demo Approve Path</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onQuickSimulateDecision('reject')}
-              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-rose-800 bg-white border border-rose-300 hover:bg-rose-50 rounded-lg transition-colors whitespace-nowrap"
-            >
-              <X className="h-3.5 w-3.5" />
-              <span>Demo Reject Path</span>
-            </button>
+          <div className="flex items-center gap-2.5">
+            <MousePointerClick className="h-4 w-4 text-blue-700 shrink-0" />
+            <span>
+              <span className="font-semibold">Hint:</span> Click the{' '}
+              <span className="font-mono font-bold text-blue-800">START: Recruiter UI</span>{' '}
+              node on the workflow graph below to start running the multi-agent pipeline.
+            </span>
           </div>
         </div>
       )}
@@ -1161,6 +1177,124 @@ export function WorkflowGraphView({
           </section>
         </aside>
       </div>
+
+      {/* Manual / Human Recruiter Review Popup Modal */}
+      {reviewModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="manual-review-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[88vh] flex flex-col overflow-hidden shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`h-9 w-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                    workflow.branchConfig.qualityGateFlagged
+                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                      : 'bg-blue-50 text-blue-700 border-blue-200'
+                  }`}
+                >
+                  {workflow.branchConfig.qualityGateFlagged ? (
+                    <AlertTriangle className="h-4 w-4" />
+                  ) : (
+                    <UserCheck className="h-4 w-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h2
+                    id="manual-review-modal-title"
+                    className="font-display text-base font-bold text-slate-900 truncate"
+                  >
+                    {workflow.branchConfig.qualityGateFlagged
+                      ? 'Manual Fairness Review Required'
+                      : 'Human Recruiter Review Required'}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5 truncate">{job.title}</p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setReviewModalOpen(false)}
+                aria-label="Close review popup"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto px-6 py-5 space-y-4 text-xs text-slate-700">
+              <p className="leading-relaxed text-slate-600">
+                Phase 1 evaluation and fairness auditing completed for{' '}
+                <span className="font-semibold text-slate-900">
+                  {candidates.length} ranked applicant{candidates.length === 1 ? '' : 's'}
+                </span>
+                . Review the scores, evidence, and decide which candidates to interview or reject.
+              </p>
+
+              {(() => {
+                const flagged = candidates.filter(
+                  (c) => c.fairnessStatus === 'flagged_manual_review'
+                );
+                if (flagged.length === 0) return null;
+                return (
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-2.5">
+                    <div className="font-semibold text-amber-950 flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                      <span>
+                        Flagged for Manual Review ({flagged.length})
+                      </span>
+                    </div>
+                    <ul className="space-y-2">
+                      {flagged.map((c) => (
+                        <li
+                          key={c.id}
+                          className="bg-white border border-amber-200 rounded-lg px-3 py-2 space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              #{c.rank} · {c.fullName}
+                            </span>
+                            <span className="font-mono text-slate-500 tabular-nums">
+                              {c.overallScore}/100
+                            </span>
+                          </div>
+                          {c.fairnessNote && (
+                            <p className="text-[11px] text-amber-900">{c.fairnessNote}</p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-slate-200 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setReviewModalOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+              >
+                Inspect Graph
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setReviewModalOpen(false);
+                  onGoToCandidates();
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
+              >
+                <span>Open Ranked Candidates</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

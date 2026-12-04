@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileText, Trash2, Upload, X } from 'lucide-react';
-import { fetchRealSampleBatch } from '../api/hireiqApi';
+import { AlertCircle, CheckCircle2, FileText, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { fetchRealSampleBatch, parseJdFile } from '../api/hireiqApi';
 import { validateResumeUploadBatch } from '../engine/workflowEngine';
 import { UploadedResumeFile } from '../types/hireiq';
 
@@ -29,8 +29,11 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
   const [interviewMode, setInterviewMode] = useState<'online' | 'in_person'>('online');
   const [rawFiles, setRawFiles] = useState<Array<{ name: string; sizeKb: number; file?: File }>>([]);
   const [loadingSample, setLoadingSample] = useState(false);
+  const [parsingJdPdf, setParsingJdPdf] = useState(false);
+  const [parsedJdInfo, setParsedJdInfo] = useState<{ filename: string; aiExtracted: boolean } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const jdFileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!open) return null;
 
@@ -80,6 +83,28 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
     setRawFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
+  const handleJdFilePick = async (fileList: FileList | null) => {
+    const file = fileList?.[0];
+    if (!file) return;
+    setFormError(null);
+    setParsingJdPdf(true);
+    try {
+      const parsed = await parseJdFile(file);
+      if (parsed.job_title) setTitle(parsed.job_title);
+      if (parsed.department) setDepartment(parsed.department);
+      if (parsed.work_location) setLocation(parsed.work_location);
+      if (parsed.description) setDescription(parsed.description);
+      setParsedJdInfo({ filename: parsed.filename || file.name, aiExtracted: parsed.ai_extracted });
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to parse job description PDF.');
+    } finally {
+      setParsingJdPdf(false);
+      if (jdFileInputRef.current) {
+        jdFileInputRef.current.value = '';
+      }
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) {
@@ -91,7 +116,7 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
       return;
     }
     if (validation.validCount === 0) {
-      setFormError('Please upload at least one valid .pdf, .docx, .txt, or .zip resume (or load the sample batch).');
+      setFormError('Please upload at least one valid .pdf, .docx, text file (.txt, .md, etc.), or .zip resume (or load the sample batch).');
       return;
     }
 
@@ -116,6 +141,7 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
       setDescription('');
       setIcalUrl('');
       setRawFiles([]);
+      setParsedJdInfo(null);
       setFormError(null);
       onClose();
     } catch (err: any) {
@@ -212,9 +238,48 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
           </div>
 
           <div>
-            <label htmlFor="job-desc-input" className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Job Description (Input to 1. JD Analysis Agent)
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label htmlFor="job-desc-input" className="block text-xs font-semibold text-slate-700">
+                Job Description (Input to 1. JD Analysis Agent)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={jdFileInputRef}
+                  type="file"
+                  accept=".pdf,.docx,.doc,.txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.htm,.rst,.rtf,.log,.text,.tex,.org,.ini,.cfg,.conf,text/*"
+                  onChange={(e) => handleJdFilePick(e.target.files)}
+                  className="hidden"
+                  aria-label="Upload Job Description file"
+                />
+                <button
+                  type="button"
+                  onClick={() => jdFileInputRef.current?.click()}
+                  disabled={parsingJdPdf || isSubmitting}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors disabled:opacity-60"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{parsingJdPdf ? 'Extracting JD with AI...' : 'Upload JD File (PDF / TXT / MD)'}</span>
+                </button>
+              </div>
+            </div>
+            {parsedJdInfo && (
+              <div className="mb-2 flex items-center justify-between gap-2 px-3 py-1.5 text-xs bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg">
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+                  <span className="font-mono truncate">{parsedJdInfo.filename}</span>
+                  <span>
+                    · Auto-filled fields ({parsedJdInfo.aiExtracted ? 'AI extracted' : 'parsed text'})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setParsedJdInfo(null)}
+                  className="text-emerald-700 hover:text-emerald-900 font-medium shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
             <textarea
               id="job-desc-input"
               rows={4}
@@ -223,7 +288,7 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
                 setDescription(e.target.value);
                 setFormError(null);
               }}
-              placeholder="Paste required skills, responsibilities, and evaluation criteria..."
+              placeholder="Paste required skills, responsibilities, and evaluation criteria, or upload a JD PDF above..."
               className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
             />
           </div>
@@ -249,15 +314,17 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept=".pdf,.docx,.txt,.zip"
+                accept=".pdf,.docx,.doc,.txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.htm,.rst,.rtf,.log,.text,.tex,.org,.ini,.cfg,.conf,.zip,text/*"
                 onChange={(e) => handleFilePick(e.target.files)}
                 className="hidden"
                 aria-label="Upload resume files"
               />
               <Upload className="h-5 w-5 text-slate-400 mx-auto" />
               <p className="mt-2 text-sm text-slate-700">
-                Select multiple resumes in <span className="font-mono text-xs">.pdf</span> or{' '}
-                <span className="font-mono text-xs">.docx</span> format
+                Select resumes in <span className="font-mono text-xs">.pdf</span>,{' '}
+                <span className="font-mono text-xs">.docx</span>,{' '}
+                <span className="font-mono text-xs">.txt</span> / text, or{' '}
+                <span className="font-mono text-xs">.zip</span> format
               </p>
               <button
                 type="button"
@@ -364,7 +431,7 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
               disabled={isSubmitting}
               className="px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
             >
-              {isSubmitting ? 'Running LangGraph Pipeline...' : 'Start Multi-Agent Workflow'}
+              {isSubmitting ? 'Preparing Workflow...' : 'Proceed to Workflow'}
             </button>
           </div>
         </form>

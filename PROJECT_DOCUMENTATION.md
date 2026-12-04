@@ -4,10 +4,10 @@
 **HireIQ** ("Smart Hiring, Zero Effort") is a multi-agent AI recruitment platform powered by **LangGraph**, **FastAPI**, **React + Vite**, **SQLite**, and **Google Gemini**. It executes a two-phase recruitment workflow:
 1. **Workflow 1/2 — Parallel Preparation & Evaluation**:
    - Concurrent execution of JD Analysis, Resume Parsing + PII Anonymization, and Input Validation / Deduplication.
-   - Barrier synchronization (`sync_join`), anonymized evidence-backed screening, conditional live web/GitHub background verification, dynamic weighted ranking with explanations, counterfactual fairness auditing, and a Quality/Fairness Gate (`PASS` vs `FLAG / LOW CONFIDENCE`).
+   - Barrier synchronization (`sync_join`), conditional parallel fan-out into concurrent per-candidate screening (`screen_anonymized_candidates_async`) ∥ concurrent per-source/per-candidate live web/GitHub background verification, dynamic weighted ranking (`rank_candidates_async`) with explanations, counterfactual fairness auditing, and a Quality/Fairness Gate (`PASS` vs `FLAG / LOW CONFIDENCE`).
 2. **Workflow 2/2 — Decisions, Human Review & Completion**:
-   - Manual Review Queue & Human-in-the-Loop (`awaiting_review`) pause/resume via FastAPI.
-   - Recruiter decisions (`APPROVE INTERVIEW`, `REJECT`, `HOLD`) routing into rank-prioritized iCal interview scheduling, slot confirmation / re-availability loop, SMTP/test-mode email communication, and SQLite audit persistence for the Dashboard.
+   - Manual Review Queue & Human-in-the-Loop (`awaiting_review`) pause/resume via FastAPI with auto-popup modal and node-click inspection.
+   - Batch & incremental recruiter decisions (`APPROVE INTERVIEW`, `REJECT`, `HOLD`) using Tick (`✓`) / Cross (`✗`) multi-selection + Proceed dispatch, routing into parallel rank-prioritized iCal interview scheduling and concurrent SMTP/test-mode invitation + rejection email dispatch (`CommunicationAgent`), persisted cleanly to SQLite.
 
 ---
 
@@ -16,7 +16,7 @@
 ```text
 HireIQ/
 ├── api/
-│   └── server.py                       # FastAPI server (Auth, JD, Workflows, SSE, Dashboard, Sample Data)
+│   └── server.py                       # FastAPI server (Auth, JD extract/parse-file, Workflows, SSE, Dashboard, Sample Data)
 ├── config/
 │   ├── workflow_config.py              # Dataclasses & enums for workflow pipeline configuration
 │   ├── email_templates.json            # Templates for online, in-person, rejected, and hold emails
@@ -24,27 +24,28 @@ HireIQ/
 │   └── smtp_config.json                # SMTP configuration (overridden by .env if provided)
 ├── frontend/                           # React 19 + TypeScript + Vite + Tailwind v4 Studio UI
 │   ├── src/api/                        # REST + EventSource SSE client & schema mappers
-│   ├── src/components/                 # Dashboard, Jobs, WorkflowGraph, Candidates, AuditLog, Modals
-│   └── src/engine/                     # 22-node SVG layout, routing simulation & unit tests
+│   ├── src/components/                 # Dashboard, Jobs, WorkflowGraph, Candidates, AuditLog, BatchDecisionModal, Modals
+│   └── src/engine/                     # Unified 22-node SVG layout, live SSE flow reducer & unit tests
 ├── src/
 │   ├── agents/
 │   │   ├── input_validator.py          # File readability, extension, size & SHA-256/text dedup
 │   │   ├── resume_parser_anonymizer.py # Structured parsing, CAND-XXX masking & isolated pii_vault
-│   │   ├── resume_screener.py          # Anonymized semantic matching + evidence extraction
-│   │   ├── background_analyzer.py      # GitHub API + HTML/portfolio/LinkedIn scraper + live callbacks
-│   │   ├── candidate_ranker.py         # Weighted semantic ranking + structured explanations
+│   │   ├── resume_screener.py          # Concurrent async anonymized semantic matching + evidence extraction
+│   │   ├── background_analyzer.py      # Concurrent GitHub API + HTML/portfolio/LinkedIn scraper + live callbacks
+│   │   ├── candidate_ranker.py         # Concurrent weighted semantic ranking + structured explanations
 │   │   ├── fairness_auditor.py         # Counterfactual perturbation, score consistency & bias flags
 │   │   ├── calendar_scheduling_agent.py# iCal calendar slot parsing & rank-based allocation
-│   │   └── communication_agent.py      # SMTP invitation & rejection/hold status notifications
+│   │   └── communication_agent.py      # Concurrent SMTP invitation & rejection/hold notifications
 │   └── utils/
-│       ├── file_parser.py              # PDF, DOCX, TXT, and ZIP extraction utilities
-│       ├── jd_analyzer.py              # Semantic LLM JD parser, scoring weights & workflow reasoner
+│       ├── file_parser.py              # PDF, DOCX, DOC, ZIP & plain text (.txt/.md/.csv/.json/.html/...) utilities
+│       ├── jd_analyzer.py              # Semantic LLM JD parser (with title/dept/location heuristic fallback), weights & router
 │       ├── link_extractor.py           # Shared GitHub/LinkedIn/portfolio URL extractor
 │       └── llm_helper.py               # Native Gemini REST client with retries & .env resolution
 ├── tests/
-│   └── test_hireiq_backend.py          # Automated pytest suite for agents, LangGraph & FastAPI
+│   └── test_hireiq_backend.py          # Automated pytest suite (13 tests) for agents, concurrency, LangGraph & FastAPI
 ├── database.py                         # SQLite schema, migrations, bcrypt auth, audit logs & queries
-├── orchestration.py                    # Two-phase LangGraph StateGraphs + SSE event pub/sub
+├── orchestration.py                    # Two-phase LangGraph StateGraphs + SSE pub/sub
+├── clear_db.sh                         # Clean SQLite workflow data reset utility (--all for full reset)
 ├── start.sh                            # Single-command launcher for FastAPI + Vite
 ├── app.py                              # Legacy Streamlit UI (retained for compatibility)
 ├── BACKEND_API_PLAN.md                 # REST + SSE API specification
@@ -73,18 +74,17 @@ SQLite Database File: `recruitment.db` (overrideable via `HIREIQ_DB_PATH`).
 1. **`init_orchestrator`**: Initializes `RecruitmentState` and fans out concurrently to 3 parallel branches:
    - **`jd_analysis`**: Calls `SemanticJDAnalyzer.analyze_jd_for_pipeline()` to extract requirements, criteria, normalized `scoring_weights`, and routing flags.
    - **`parse_and_anonymize`**: Calls `ResumeParserAnonymizerAgent.parse_and_anonymize_batch()`, isolating PII in `pii_vault` keyed by `candidate_uid` (`CAND-001`, ...) and masking identity/URLs/pronouns in `anonymized_text`.
-   - **`input_validation`**: Calls `InputValidationAgent.validate_files()` to check extensions (`.pdf`, `.docx`, `.txt`), readability, binary/content duplicates, and permitted external profile links.
-2. **`sync_join`**: Joins all 3 branches and filters parsed anonymized profiles to validated files.
-3. **`screening`**: Calls `ResumeScreeningAgent.screen_anonymized_candidates()` to compute semantic eligibility, `overall_score`, `confidence_score`, `evidence` quotes, and `missing_evidence`.
-4. **`_route_after_screening`**: Routes to `background_verification` when resumes contain permitted links, the role is technical, or `run_background=True` (unless explicitly disabled with `run_background=False`).
-5. **`background_verification`**: Calls `BackgroundVerifierLocalAgent.verify_anonymized_candidates()`, scraping GitHub (REST API + `lxml.html`), portfolio/developer URLs, and LinkedIn public metadata while streaming live SSE progress events via `publish_live_event`.
-6. **`ranking`**: Calls `CandidateRankingAgent.rank_candidates()` using JD `scoring_weights` and produces structured `explanations`.
-7. **`fairness_audit`**: Calls `FairnessAuditAgent.audit()` to run counterfactual stability checks, weighted score consistency verification, rank monotonicity, and PII leak detection.
-8. **`_route_quality_fairness_gate`**: Routes flagged/low-confidence/missing-evidence batches through **`manual_review_queue`** before pausing at **`human_review_gate`** (`status = "awaiting_review"`).
+   - **`input_validation`**: Calls `InputValidationAgent.validate_files()` to check supported document/text extensions (`ResumeParser.SUPPORTED_EXTENSIONS`), readability, binary/content duplicates, and permitted external profile links.
+2. **`sync_join` & `_route_after_sync_join`**: Joins all 3 preparation branches, filters parsed anonymized profiles to validated files, and conditionally fans out concurrently to `["screening", "background_verification"]` (or `["screening"]` when background verification is skipped).
+3. **`screening`**: Calls `ResumeScreeningAgent.screen_anonymized_candidates_async()` to concurrently evaluate anonymized eligibility, `overall_score`, `confidence_score`, `evidence` quotes, and `missing_evidence`.
+4. **`background_verification`**: Runs concurrently with screening (starting from `validated_anonymized_candidates`) via `BackgroundVerifierLocalAgent.verify_anonymized_candidates()`, scraping GitHub, portfolio/developer URLs, and LinkedIn public metadata concurrently per candidate and per source while streaming live SSE progress events via `publish_live_event`.
+5. **`ranking`**: Joins screening + verification and calls `CandidateRankingAgent.rank_candidates_async()` concurrently using JD `scoring_weights` and produces structured `explanations`.
+6. **`fairness_audit`**: Calls `FairnessAuditAgent.audit()` to run counterfactual stability checks, weighted score consistency verification, rank monotonicity, and PII leak detection.
+7. **`_route_quality_fairness_gate`**: Routes flagged/low-confidence/missing-evidence batches through **`manual_review_queue`** before pausing at **`human_review_gate`** (`status = "awaiting_review"`).
 
-### Workflow 2/2 (`phase2_graph` & Incremental Review)
-- **Batch Mode**: `submit_recruiter_decisions(..., incremental=False)` runs `apply_recruiter_decisions` → `scheduling` → `slot_confirmation_check` (pausing at `awaiting_slot_confirmation`, with `request_new_availability` / `return_to_recruiter` loop via `submit_slot_confirmation`) → `communication` → `persist_dashboard`.
-- **Incremental Mode**: `submit_recruiter_decisions(..., incremental=True)` processes individual candidate approvals/rejections directly from the Candidates UI, supporting custom `selected_slot` and `subject`/`body` overrides while preserving pending candidates until all are decided.
+### Workflow 2/2 (`phase2_graph` & Batch/Incremental Review)
+- **Batch Graph Mode (`incremental=False`)**: `submit_recruiter_decisions` runs `apply_recruiter_decisions` → `scheduling` (concurrently dispatching `REJECT` / `HOLD` notifications while scheduling approved slots) → `slot_confirmation_check` (with availability retry loop via `submit_slot_confirmation`) → `communication` → `persist_dashboard`.
+- **UI Batch & Incremental Mode (`incremental=True`)**: Supports staging multiple `APPROVE INTERVIEW` and `REJECT` decisions in a single call from **Ranked Applicants & Decisions**, auto-scheduling conflict-free slots for all shortlisted candidates while concurrently sending personalized interview invitations and rejection status emails (`{candidate_name}`, `{interview_date}`, `{interview_time}`, `{meeting_link}`).
 
 ---
 

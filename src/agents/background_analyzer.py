@@ -387,251 +387,304 @@ class BackgroundVerifierLocalAgent:
             "verified_candidates": verified_candidates_output,
         }
 
+    async def _verify_single_anonymized_candidate(
+        self,
+        idx: int,
+        total: int,
+        candidate: Dict[str, Any],
+        pii_vault: Dict[str, Dict],
+        permitted_sources_by_file: Dict[str, Dict],
+        on_progress: Optional[Callable[[Dict[str, Any]], Any]],
+    ) -> Dict[str, Any]:
+        uid = candidate.get("candidate_uid") or candidate.get("candidate_info", {}).get("name", "Unknown")
+        file_path = candidate.get("file", "")
+        vault_entry = pii_vault.get(uid, {})
+        sources = (
+            permitted_sources_by_file.get(file_path)
+            or vault_entry.get("profile_links")
+            or candidate.get("profile_links", {})
+        )
+        claimed_skills = list(
+            candidate.get("skills_summary", {}).get("skills")
+            or candidate.get("skills")
+            or []
+        )
+
+        github_url = sources.get("github") if isinstance(sources, dict) else None
+        linkedin_url = sources.get("linkedin") if isinstance(sources, dict) else None
+        portfolio_url = sources.get("portfolio") if isinstance(sources, dict) else None
+        other_links = list(sources.get("other_links") or []) if isinstance(sources, dict) else []
+
+        await self._emit_progress(on_progress, {
+            "stage": "background_verification",
+            "event_type": "candidate_verification_started",
+            "candidate_uid": uid,
+            "index": idx,
+            "total": total,
+            "sources": {
+                "github": bool(github_url),
+                "linkedin": bool(linkedin_url),
+                "portfolio": bool(portfolio_url),
+                "other_count": len(other_links),
+            },
+        })
+
+        github_username = None
+        if github_url:
+            match = re.search(r"github\.com/([\w-]+)", github_url, re.IGNORECASE)
+            if match:
+                github_username = match.group(1).strip()
+
+        async def _check_github():
+            if not github_username:
+                return None
+            await self._emit_progress(on_progress, {
+                "stage": "background_verification",
+                "event_type": "scraping_source_started",
+                "candidate_uid": uid,
+                "source_type": "github",
+                "url": github_url,
+            })
+            api_result = await asyncio.to_thread(self._fetch_github_profile_data, github_username)
+            gh_verified = False
+            gh_score = 0
+            gh_metrics: Dict[str, Any] = {}
+            claims: List[str] = []
+            mismatches: List[str] = []
+            if api_result:
+                repos = int(api_result.get("repositories", 0))
+                followers = int(api_result.get("followers", 0))
+                languages_used = api_result.get("languages_used", [])
+                pinned_repos = api_result.get("pinned_repos", [])
+                gh_score = self.calculate_github_score(repos, followers)
+                gh_verified = True
+                gh_metrics = {
+                    "url": github_url,
+                    "repositories": repos,
+                    "followers": followers,
+                    "total_stars": api_result.get("total_stars", 0),
+                    "languages_used": languages_used,
+                    "pinned_repos": pinned_repos,
+                    "bio": api_result.get("bio", ""),
+                    "scrape_source": api_result.get("scrape_source", "github_api"),
+                }
+                claims.append(
+                    f"GitHub verified ({api_result.get('scrape_source')}): {repos} repos, {followers} followers"
+                )
+                claimed_lower = {s.lower() for s in claimed_skills}
+                lang_lower = {l.lower() for l in languages_used}
+                overlap = sorted(claimed_lower & lang_lower)
+                if overlap:
+                    claims.append(f"GitHub languages match resume skills: {', '.join(overlap)}")
+                elif languages_used:
+                    mismatches.append(
+                        f"GitHub top languages ({', '.join(languages_used[:3])}) differ from primary resume skills"
+                    )
+                gh_check = {
+                    "source_type": "github",
+                    "url": github_url,
+                    "status": "scraped",
+                    "http_status": api_result.get("http_status", 200),
+                    "scraped_title": f"@{github_username} ({repos} repos)",
+                    "matched_skills": overlap,
+                    "summary": f"Scraped {repos} repos, {followers} followers, languages: {', '.join(languages_used[:4]) or 'N/A'}",
+                }
+            else:
+                mismatches.append(f"GitHub profile {github_url} could not be reached or parsed")
+                gh_check = {
+                    "source_type": "github",
+                    "url": github_url,
+                    "status": "unreachable",
+                    "http_status": None,
+                    "scraped_title": f"@{github_username}",
+                    "matched_skills": [],
+                    "summary": "GitHub profile unreachable or rate-limited",
+                }
+            await self._emit_progress(on_progress, {
+                "stage": "background_verification",
+                "event_type": "scraping_source_completed",
+                "candidate_uid": uid,
+                **gh_check,
+                "github_metrics": gh_metrics,
+            })
+            return gh_verified, gh_score, gh_metrics, gh_check, claims, mismatches
+
+        async def _check_web(src_type: str, target_url: str):
+            await self._emit_progress(on_progress, {
+                "stage": "background_verification",
+                "event_type": "scraping_source_started",
+                "candidate_uid": uid,
+                "source_type": src_type,
+                "url": target_url,
+            })
+            web_check = await asyncio.to_thread(
+                self._scrape_web_profile, target_url, claimed_skills, src_type
+            )
+            await self._emit_progress(on_progress, {
+                "stage": "background_verification",
+                "event_type": "scraping_source_completed",
+                "candidate_uid": uid,
+                **web_check,
+            })
+            return web_check
+
+        async def _check_linkedin():
+            if not linkedin_url:
+                return None
+            await self._emit_progress(on_progress, {
+                "stage": "background_verification",
+                "event_type": "scraping_source_started",
+                "candidate_uid": uid,
+                "source_type": "linkedin",
+                "url": linkedin_url,
+            })
+            li_check = await asyncio.to_thread(
+                self._scrape_linkedin_profile, linkedin_url, claimed_skills
+            )
+            await self._emit_progress(on_progress, {
+                "stage": "background_verification",
+                "event_type": "scraping_source_completed",
+                "candidate_uid": uid,
+                **li_check,
+            })
+            return li_check
+
+        web_targets: List[tuple] = []
+        if portfolio_url:
+            web_targets.append(("portfolio", portfolio_url))
+        for extra_url in other_links[:2]:
+            web_targets.append(("developer_link", extra_url))
+
+        gh_task = _check_github()
+        web_tasks = [_check_web(src_type, target_url) for src_type, target_url in web_targets]
+        li_task = _check_linkedin()
+
+        gh_res, li_res, *web_results = await asyncio.gather(gh_task, li_task, *web_tasks)
+
+        source_checks: List[Dict[str, Any]] = []
+        verified_claims: List[str] = []
+        claim_mismatches: List[str] = []
+
+        github_verified = False
+        github_score = 0
+        github_metrics: Dict[str, Any] = {}
+        if gh_res is not None:
+            github_verified, github_score, github_metrics, gh_check, gh_claims, gh_mismatches = gh_res
+            source_checks.append(gh_check)
+            verified_claims.extend(gh_claims)
+            claim_mismatches.extend(gh_mismatches)
+
+        portfolio_verified = False
+        portfolio_score = 0
+        for web_check in web_results:
+            source_checks.append(web_check)
+            if web_check["status"] == "scraped":
+                portfolio_verified = True
+                portfolio_score = max(portfolio_score, 3 if web_check["matched_skills"] else 2)
+                verified_claims.append(web_check["summary"])
+            else:
+                claim_mismatches.append(web_check["summary"])
+
+        linkedin_verified = False
+        linkedin_score = 0
+        if li_res is not None:
+            source_checks.append(li_res)
+            if li_res["status"] in ("scraped", "auth_gated"):
+                linkedin_verified = True
+                linkedin_score = 3 if li_res["status"] == "scraped" else 2
+                verified_claims.append(li_res["summary"])
+            else:
+                claim_mismatches.append(li_res["summary"])
+
+        is_verified = github_verified or portfolio_verified or linkedin_verified
+        verification_score = self.calculate_verification_score(
+            github_verified=github_verified,
+            github_score=max(github_score, portfolio_score),
+            linkedin_verified=linkedin_verified,
+            linkedin_score=linkedin_score,
+        )
+
+        detail = {
+            "candidate_uid": uid,
+            "verified": is_verified,
+            "verification_score": verification_score,
+            "github_verified": github_verified,
+            "linkedin_verified": linkedin_verified,
+            "portfolio_present": bool(portfolio_url or other_links),
+            "portfolio_verified": portfolio_verified,
+            "github_metrics": github_metrics,
+            "source_checks": source_checks,
+            "verified_claims": verified_claims,
+            "claim_mismatches": claim_mismatches,
+        }
+
+        await self._emit_progress(on_progress, {
+            "stage": "background_verification",
+            "event_type": "candidate_verification_completed",
+            "candidate_uid": uid,
+            "verified": is_verified,
+            "verification_score": verification_score,
+            "source_count": len(source_checks),
+            "verified_claims": verified_claims,
+            "claim_mismatches": claim_mismatches,
+        })
+
+        return detail
+
     async def verify_anonymized_candidates(
         self,
         screening_output: Dict,
         pii_vault: Optional[Dict[str, Dict]] = None,
         permitted_sources_by_file: Optional[Dict[str, Dict]] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        candidates_list: Optional[List[Dict[str, Any]]] = None,
+        max_concurrency: int = 5,
     ) -> Dict:
         """
-        3. Background Verification Agent (Workflow 1/2)
+        3. Background Verification Agent (Workflow 1/2 - Concurrent)
         Scrapes linked GitHub, Portfolio/Developer websites, and LinkedIn profiles
-        and emits live progress events without leaking PII into anonymized ranking.
+        concurrently across sources and candidates while streaming live progress events.
         """
-        eligible_candidates = screening_output.get("eligible_candidates", [])
+        target_candidates = (
+            candidates_list
+            if candidates_list is not None
+            else screening_output.get("eligible_candidates", [])
+        )
         pii_vault = pii_vault or {}
         permitted_sources_by_file = permitted_sources_by_file or {}
+        total = len(target_candidates)
+        semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _worker(idx: int, cand: Dict[str, Any]) -> Dict[str, Any]:
+            async with semaphore:
+                return await self._verify_single_anonymized_candidate(
+                    idx=idx,
+                    total=total,
+                    candidate=cand,
+                    pii_vault=pii_vault,
+                    permitted_sources_by_file=permitted_sources_by_file,
+                    on_progress=on_progress,
+                )
+
+        details_list = await asyncio.gather(
+            *(_worker(i, c) for i, c in enumerate(target_candidates, 1))
+        )
 
         verified_candidates_output: List[Dict[str, Any]] = []
         verification_details_by_uid: Dict[str, Dict[str, Any]] = {}
 
-        for idx, candidate in enumerate(eligible_candidates, 1):
-            uid = candidate.get("candidate_uid") or candidate.get("candidate_info", {}).get("name", "Unknown")
-            file_path = candidate.get("file", "")
-            vault_entry = pii_vault.get(uid, {})
-            sources = (
-                permitted_sources_by_file.get(file_path)
-                or vault_entry.get("profile_links")
-                or candidate.get("profile_links", {})
-            )
-            claimed_skills = list(candidate.get("skills_summary", {}).get("skills", []) or [])
-
-            github_url = sources.get("github") if isinstance(sources, dict) else None
-            linkedin_url = sources.get("linkedin") if isinstance(sources, dict) else None
-            portfolio_url = sources.get("portfolio") if isinstance(sources, dict) else None
-            other_links = list(sources.get("other_links") or []) if isinstance(sources, dict) else []
-
-            await self._emit_progress(on_progress, {
-                "stage": "background_verification",
-                "event_type": "candidate_verification_started",
-                "candidate_uid": uid,
-                "index": idx,
-                "total": len(eligible_candidates),
-                "sources": {
-                    "github": bool(github_url),
-                    "linkedin": bool(linkedin_url),
-                    "portfolio": bool(portfolio_url),
-                    "other_count": len(other_links),
-                },
-            })
-
-            source_checks: List[Dict[str, Any]] = []
-            verified_claims: List[str] = []
-            claim_mismatches: List[str] = []
-
-            # 1. GitHub API + HTML Scraping
-            github_username = None
-            if github_url:
-                match = re.search(r"github\.com/([\w-]+)", github_url, re.IGNORECASE)
-                if match:
-                    github_username = match.group(1).strip()
-
-            github_verified = False
-            github_score = 0
-            github_metrics: Dict[str, Any] = {}
-
-            if github_username:
-                await self._emit_progress(on_progress, {
-                    "stage": "background_verification",
-                    "event_type": "scraping_source_started",
-                    "candidate_uid": uid,
-                    "source_type": "github",
-                    "url": github_url,
-                })
-
-                api_result = await asyncio.to_thread(self._fetch_github_profile_data, github_username)
-                if api_result:
-                    repos = int(api_result.get("repositories", 0))
-                    followers = int(api_result.get("followers", 0))
-                    languages_used = api_result.get("languages_used", [])
-                    pinned_repos = api_result.get("pinned_repos", [])
-                    github_score = self.calculate_github_score(repos, followers)
-                    github_verified = True
-                    github_metrics = {
-                        "url": github_url,
-                        "repositories": repos,
-                        "followers": followers,
-                        "total_stars": api_result.get("total_stars", 0),
-                        "languages_used": languages_used,
-                        "pinned_repos": pinned_repos,
-                        "bio": api_result.get("bio", ""),
-                        "scrape_source": api_result.get("scrape_source", "github_api"),
-                    }
-                    verified_claims.append(
-                        f"GitHub verified ({api_result.get('scrape_source')}): {repos} repos, {followers} followers"
-                    )
-                    claimed_lower = {s.lower() for s in claimed_skills}
-                    lang_lower = {l.lower() for l in languages_used}
-                    overlap = sorted(claimed_lower & lang_lower)
-                    if overlap:
-                        verified_claims.append(f"GitHub languages match resume skills: {', '.join(overlap)}")
-                    elif languages_used:
-                        claim_mismatches.append(
-                            f"GitHub top languages ({', '.join(languages_used[:3])}) differ from primary resume skills"
-                        )
-
-                    gh_check = {
-                        "source_type": "github",
-                        "url": github_url,
-                        "status": "scraped",
-                        "http_status": api_result.get("http_status", 200),
-                        "scraped_title": f"@{github_username} ({repos} repos)",
-                        "matched_skills": overlap,
-                        "summary": f"Scraped {repos} repos, {followers} followers, languages: {', '.join(languages_used[:4]) or 'N/A'}",
-                    }
-                else:
-                    claim_mismatches.append(f"GitHub profile {github_url} could not be reached or parsed")
-                    gh_check = {
-                        "source_type": "github",
-                        "url": github_url,
-                        "status": "unreachable",
-                        "http_status": None,
-                        "scraped_title": f"@{github_username}",
-                        "matched_skills": [],
-                        "summary": "GitHub profile unreachable or rate-limited",
-                    }
-
-                source_checks.append(gh_check)
-                await self._emit_progress(on_progress, {
-                    "stage": "background_verification",
-                    "event_type": "scraping_source_completed",
-                    "candidate_uid": uid,
-                    **gh_check,
-                    "github_metrics": github_metrics,
-                })
-
-            # 2. Portfolio & Additional Developer Links Scraping
-            portfolio_verified = False
-            portfolio_score = 0
-            web_targets: List[tuple] = []
-            if portfolio_url:
-                web_targets.append(("portfolio", portfolio_url))
-            for extra_url in other_links[:2]:
-                web_targets.append(("developer_link", extra_url))
-
-            for src_type, target_url in web_targets:
-                await self._emit_progress(on_progress, {
-                    "stage": "background_verification",
-                    "event_type": "scraping_source_started",
-                    "candidate_uid": uid,
-                    "source_type": src_type,
-                    "url": target_url,
-                })
-
-                web_check = await asyncio.to_thread(
-                    self._scrape_web_profile, target_url, claimed_skills, src_type
-                )
-                source_checks.append(web_check)
-
-                if web_check["status"] == "scraped":
-                    portfolio_verified = True
-                    portfolio_score = max(portfolio_score, 3 if web_check["matched_skills"] else 2)
-                    verified_claims.append(web_check["summary"])
-                else:
-                    claim_mismatches.append(web_check["summary"])
-
-                await self._emit_progress(on_progress, {
-                    "stage": "background_verification",
-                    "event_type": "scraping_source_completed",
-                    "candidate_uid": uid,
-                    **web_check,
-                })
-
-            # 3. LinkedIn Profile Verification / Scraping
-            linkedin_verified = False
-            linkedin_score = 0
-            if linkedin_url:
-                await self._emit_progress(on_progress, {
-                    "stage": "background_verification",
-                    "event_type": "scraping_source_started",
-                    "candidate_uid": uid,
-                    "source_type": "linkedin",
-                    "url": linkedin_url,
-                })
-
-                li_check = await asyncio.to_thread(
-                    self._scrape_linkedin_profile, linkedin_url, claimed_skills
-                )
-                source_checks.append(li_check)
-
-                if li_check["status"] in ("scraped", "auth_gated"):
-                    linkedin_verified = True
-                    linkedin_score = 3 if li_check["status"] == "scraped" else 2
-                    verified_claims.append(li_check["summary"])
-                else:
-                    claim_mismatches.append(li_check["summary"])
-
-                await self._emit_progress(on_progress, {
-                    "stage": "background_verification",
-                    "event_type": "scraping_source_completed",
-                    "candidate_uid": uid,
-                    **li_check,
-                })
-
-            is_verified = github_verified or portfolio_verified or linkedin_verified
-            verification_score = self.calculate_verification_score(
-                github_verified=github_verified,
-                github_score=max(github_score, portfolio_score),
-                linkedin_verified=linkedin_verified,
-                linkedin_score=linkedin_score,
-            )
-
-            detail = {
-                "candidate_uid": uid,
-                "verified": is_verified,
-                "verification_score": verification_score,
-                "github_verified": github_verified,
-                "linkedin_verified": linkedin_verified,
-                "portfolio_present": bool(portfolio_url or other_links),
-                "portfolio_verified": portfolio_verified,
-                "github_metrics": github_metrics,
-                "source_checks": source_checks,
-                "verified_claims": verified_claims,
-                "claim_mismatches": claim_mismatches,
-            }
+        for detail in details_list:
+            uid = detail["candidate_uid"]
             verification_details_by_uid[uid] = detail
-
-            await self._emit_progress(on_progress, {
-                "stage": "background_verification",
-                "event_type": "candidate_verification_completed",
-                "candidate_uid": uid,
-                "verified": is_verified,
-                "verification_score": verification_score,
-                "source_count": len(source_checks),
-                "verified_claims": verified_claims,
-                "claim_mismatches": claim_mismatches,
-            })
-
-            if is_verified:
+            if detail["verified"]:
                 verified_candidates_output.append({
                     "candidate_uid": uid,
                     "name": uid,
-                    "verification_score": verification_score,
-                    "verified_claims": verified_claims,
-                    "claim_mismatches": claim_mismatches,
-                    "github_metrics": github_metrics,
-                    "source_checks": source_checks,
+                    "verification_score": detail["verification_score"],
+                    "verified_claims": detail["verified_claims"],
+                    "claim_mismatches": detail["claim_mismatches"],
+                    "github_metrics": detail["github_metrics"],
+                    "source_checks": detail["source_checks"],
                 })
 
         self._save_verified_candidates(verified_candidates_output)

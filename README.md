@@ -17,11 +17,9 @@ flowchart LR
     JD --> Sync["SYNC / JOIN"]
     Anon --> Sync
     Val --> Sync
-    Sync --> Screen["2. Resume Screening Agent"]
-    Screen --> VGate{"Verification needed?"}
-    Val -. "Permitted links" .-> BG
-    VGate -- YES --> BG["3. Background Verification Agent (GitHub + Web Scraping)"]
-    VGate -- NO --> Rank["4. Candidate Ranking Agent"]
+    Sync --> Screen["2. Resume Screening Agent (Concurrent)"]
+    Sync -. "Permitted links / Technical role" .-> BG["3. Background Verification Agent (GitHub + Web Scraping)"]
+    Screen --> Rank["4. Candidate Ranking Agent (Concurrent)"]
     BG --> Rank
     Rank --> Fair["Fairness Audit"]
     Fair --> QGate{"Quality / Fairness Gate"}
@@ -38,11 +36,13 @@ flowchart LR
 ```
 
 ### Key Capabilities
-- **Parallel Preparation & Sync/Join**: Runs JD analysis (extracting criteria & dynamic scoring weights), resume parsing + PII anonymization (`CAND-XXX` masking with isolated `pii_vault`), and file validation/deduplication concurrently before synchronizing.
+- **Parallel Preparation & Evaluation**: Runs JD analysis, resume parsing + PII anonymization (`CAND-XXX` masking with isolated `pii_vault`), and file validation/deduplication concurrently into `SYNC / JOIN`, then fans out concurrently into per-candidate **Resume Screening** (`screen_anonymized_candidates_async`) ∥ per-source/per-candidate **Background Verification** before joining at concurrent **Candidate Ranking** (`rank_candidates_async`).
+- **AI Job Description File Extraction & Universal Text Support**: Upload `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.yaml`, `.html`, `.rtf`, or `.zip` files for resumes or upload JDs via `POST /api/jd/parse-file` to auto-fill Title, Department, Location, and Description.
 - **Evidence-Backed Semantic Screening**: Evaluates anonymized resumes against JD criteria with supporting resume quotes, confidence scores, and missing-evidence detection.
-- **Live Background Verification & Scraping**: Scrapes linked **GitHub** profiles (REST API + HTML fallback), **Portfolio/Developer websites** (`lxml.html`), and checks **LinkedIn** URLs, streaming real-time scraping events over **Server-Sent Events (SSE)**.
-- **Fairness Audit & Quality Gate**: Checks counterfactual perturbation stability, weighted scoring consistency, rank monotonicity, and PII leak prevention, automatically flagging low-confidence or missing-evidence candidates into the **Manual Review Queue**.
-- **Human-in-the-Loop & Scheduling Loop**: Pauses at `awaiting_review` for recruiter decisions (`APPROVE INTERVIEW`, `REJECT`, `HOLD`), proposes/confirms interview slots via iCal (`CalendarSchedulingAgent`), supports availability re-requests, and dispatches invitations/status emails (`CommunicationAgent`).
+- **Live Background Verification & Scraping**: Concurrently scrapes linked **GitHub** profiles (REST API + HTML fallback), **Portfolio/Developer websites** (`lxml.html`), and **LinkedIn** URLs, streaming real-time SSE node and edge propagation events (`applyLiveWorkflowEvent`).
+- **Fairness Audit, Auto-Popup Review & Quality Gate**: Checks counterfactual perturbation stability, weighted scoring consistency, rank monotonicity, and PII leak prevention, opening a Manual / Human Recruiter Review popup automatically (and on node click) when review is required.
+- **Batch Multi-Candidate Shortlisting & Concurrent Communication**: Select multiple candidates with `✓` / `✗` (unticked pending candidates default to rejected), click **Proceed** to trigger parallel iCal interview scheduling and concurrent invite + rejection email dispatch (`CommunicationAgent`), and inspect results in SQLite & Dashboard.
+- **Mandatory Authentication Gate**: Blocks workspace access until signed in (`AuthModal required`), backed by `bcrypt` passwords and HMAC-signed Bearer tokens.
 - **Full Auditability in SQLite**: Persists workflow runs, candidates, evidence, explanations, fairness flags, manual review queue resolutions, interview slots, and immutable `audit_logs`.
 
 ---
@@ -71,8 +71,8 @@ HireIQ/
 ├── frontend/
 │   ├── src/
 │   │   ├── api/                     # Typed REST/SSE client & backend-to-UI mappers
-│   │   ├── components/              # Dashboard, Jobs, WorkflowGraph, Candidates, Audit, Modals
-│   │   ├── engine/                  # SVG workflow graph layout, edge geometry & tests
+│   │   ├── components/              # Dashboard, Jobs, WorkflowGraph, Candidates, Audit, Modals, BatchDecisionModal
+│   │   ├── engine/                  # SVG workflow graph layout, live SSE propagation & unit tests
 │   │   └── types/                   # TypeScript domain contracts
 │   ├── package.json
 │   └── vite.config.ts               # Dev server + /api proxy to FastAPI
@@ -87,7 +87,7 @@ HireIQ/
 │   │   ├── calendar_scheduling_agent.py # iCal availability & rank-prioritized slots
 │   │   └── communication_agent.py   # SMTP / test-mode invitation & status notifications
 │   └── utils/
-│       ├── file_parser.py           # PDF, DOCX, TXT, ZIP text extraction
+│       ├── file_parser.py           # PDF, DOCX, DOC, ZIP & plain text (.txt/.md/.csv/.json/.html/...) extraction
 │       ├── jd_analyzer.py           # Semantic JD parser, weights & routing signals
 │       ├── link_extractor.py        # Shared GitHub/LinkedIn/portfolio URL extractor
 │       └── llm_helper.py            # Gemini REST wrapper with retries & .env resolution
@@ -95,6 +95,7 @@ HireIQ/
 │   └── test_hireiq_backend.py       # Pytest suite covering agents, LangGraph, SSE & API
 ├── database.py                      # SQLite schema, migrations, audit logs & CRUD
 ├── orchestration.py                 # Two-phase LangGraph orchestrator + SSE pub/sub
+├── clear_db.sh                      # Clear SQLite workflow data (--all to also reset users)
 ├── start.sh                         # Single-command launcher for backend + frontend
 ├── BACKEND_API_PLAN.md              # Detailed REST/SSE API contract
 └── PROJECT_DOCUMENTATION.md         # Deep-dive system architecture reference
@@ -140,8 +141,10 @@ cd frontend && npm install
 ```bash
 ./start.sh
 ```
-- **Frontend UI:** `http://localhost:3000` (default seeded login: `admin` / `admin123`, or register a new account)
+- **Frontend UI:** `http://localhost:3000` (sign-in required; default seeded login `admin` / `admin123` or register an account)
 - **FastAPI Docs:** `http://127.0.0.1:8000/docs` (automatically selects `8001` if `8000` is occupied and updates the Vite proxy)
+- **Launch Flow:** In **New Hiring Workflow**, fill or upload a JD file, click **Proceed to Workflow**, then click the **START: Recruiter UI** node on the graph canvas (a hint appears after 3 seconds if unclicked) to watch live SSE propagation.
+- **Clear DB Utility:** `./clear_db.sh` resets workflow runs, sessions, candidates, review items, slots, and audit logs (`./clear_db.sh --all` also resets `users`).
 
 ---
 
@@ -156,10 +159,10 @@ Two ready-to-run batches (each containing a JD, 10 resumes spanning Strong → G
 ## Running Tests & Checks
 
 ```bash
-# Backend pytest suite (9 tests)
+# Backend pytest suite (13 tests covering agents, concurrency, JD parsing & batch review)
 .venv/bin/pytest -v tests/test_hireiq_backend.py
 
-# Frontend TypeScript check, production build & workflow engine tests
+# Frontend TypeScript check, production build & workflow engine tests (6 tests)
 cd frontend
 npm run lint
 npm run build

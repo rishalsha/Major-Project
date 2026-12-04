@@ -18,7 +18,7 @@ interface CandidatesViewProps {
   candidates: Candidate[];
   emails: DispatchedEmail[];
   initialSelectedCandidateId?: string | null;
-  onStartDecision: (candidate: Candidate, decision: 'approved' | 'rejected') => void;
+  onProceedBatchDecisions: (approvedIds: string[], rejectedIds: string[]) => void;
   onViewWorkflow: () => void;
 }
 
@@ -29,17 +29,73 @@ export function CandidatesView({
   candidates,
   emails,
   initialSelectedCandidateId,
-  onStartDecision,
+  onProceedBatchDecisions,
   onViewWorkflow,
 }: CandidatesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<CandidateFilter>('all');
   const [anonymizedPreview, setAnonymizedPreview] = useState(false);
+  const [stagedDecisions, setStagedDecisions] = useState<Record<string, 'approved' | 'rejected'>>({});
 
   const sortedCandidates = useMemo(
     () => [...candidates].sort((a, b) => a.rank - b.rank),
     [candidates]
   );
+
+  // Keep only staged selections for candidates still pending in the active job
+  useEffect(() => {
+    const pendingSet = new Set(
+      sortedCandidates.filter((c) => c.decision === 'pending').map((c) => c.id)
+    );
+    setStagedDecisions((prev) => {
+      const next: Record<string, 'approved' | 'rejected'> = {};
+      let changed = false;
+      for (const [id, status] of Object.entries(prev)) {
+        if (pendingSet.has(id)) {
+          next[id] = status;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [job.id, sortedCandidates]);
+
+  const pendingCandidates = useMemo(
+    () => sortedCandidates.filter((c) => c.decision === 'pending'),
+    [sortedCandidates]
+  );
+
+  const approvedPendingIds = useMemo(
+    () => pendingCandidates.filter((c) => stagedDecisions[c.id] === 'approved').map((c) => c.id),
+    [pendingCandidates, stagedDecisions]
+  );
+
+  // Any pending candidate not explicitly ticked (✓) is treated as rejected
+  const rejectedPendingIds = useMemo(
+    () => pendingCandidates.filter((c) => stagedDecisions[c.id] !== 'approved').map((c) => c.id),
+    [pendingCandidates, stagedDecisions]
+  );
+
+  const toggleStagedDecision = (candidateId: string, choice: 'approved' | 'rejected') => {
+    setStagedDecisions((prev) => {
+      const next = { ...prev };
+      if (next[candidateId] === choice) {
+        delete next[candidateId];
+      } else {
+        next[candidateId] = choice;
+      }
+      return next;
+    });
+  };
+
+  const selectTopPending = (count: number) => {
+    const next: Record<string, 'approved' | 'rejected'> = {};
+    pendingCandidates.forEach((c, idx) => {
+      next[c.id] = idx < count ? 'approved' : 'rejected';
+    });
+    setStagedDecisions(next);
+  };
 
   const filteredCandidates = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -188,6 +244,54 @@ export function CandidatesView({
         </div>
       </div>
 
+      {/* Final Batch Proceed Bar */}
+      {pendingCandidates.length > 0 && (
+        <div
+          role="region"
+          aria-label="Final decision proceed bar"
+          className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs"
+        >
+          <div className="text-xs text-slate-600 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-display text-sm font-bold text-slate-900">
+                Final Shortlist Queue
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono font-semibold">
+                ✓ Selected: {approvedPendingIds.length}
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 font-mono font-semibold">
+                ✗ Rejected: {rejectedPendingIds.length}
+              </span>
+            </div>
+            <div>
+              Use <span className="font-semibold text-emerald-700">✓</span> to select candidates for interviews and <span className="font-semibold text-rose-700">✗</span> to reject (unticked pending candidates are rejected too), then click Proceed.
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {Object.keys(stagedDecisions).length > 0 && (
+              <button
+                type="button"
+                onClick={() => setStagedDecisions({})}
+                className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900"
+              >
+                Reset Ticks
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onProceedBatchDecisions(approvedPendingIds, rejectedPendingIds)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Mail className="h-3.5 w-3.5" />
+              <span>
+                Proceed · Send Emails ({approvedPendingIds.length} Approved, {rejectedPendingIds.length} Rejected)
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Master-Detail Split */}
       {filteredCandidates.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
@@ -215,19 +319,57 @@ export function CandidatesView({
             aria-label="Ranked applicant list"
             className="lg:col-span-4 bg-white border border-slate-200 rounded-xl overflow-hidden"
           >
-            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between text-xs text-slate-500">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
               <span className="font-semibold text-slate-700">Ranked Shortlist</span>
-              <span className="font-mono tabular-nums">Ordered by Weighted Score</span>
+              {pendingCandidates.length > 1 ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => selectTopPending(Math.min(2, pendingCandidates.length))}
+                    className="px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded"
+                  >
+                    Tick Top 2
+                  </button>
+                  {pendingCandidates.length >= 3 && (
+                    <button
+                      type="button"
+                      onClick={() => selectTopPending(3)}
+                      className="px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded"
+                    >
+                      Tick Top 3
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => selectTopPending(pendingCandidates.length)}
+                    className="px-2 py-0.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
+                  >
+                    Tick All
+                  </button>
+                </div>
+              ) : (
+                <span className="font-mono tabular-nums">Ordered by Weighted Score</span>
+              )}
             </div>
 
             <ul className="divide-y divide-slate-100">
               {filteredCandidates.map((cand) => {
                 const isSelected = selectedCandidate?.id === cand.id;
+                const isPending = cand.decision === 'pending';
+                const stagedChoice = isPending ? stagedDecisions[cand.id] : undefined;
+                const isTicked = cand.decision === 'approved' || stagedChoice === 'approved';
+                const isCrossed = cand.decision === 'rejected' || stagedChoice === 'rejected';
                 return (
                   <li key={cand.id}>
                     <div
                       className={`px-5 py-4 transition-colors ${
-                        isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                        stagedChoice === 'approved'
+                          ? 'bg-emerald-50/70'
+                          : stagedChoice === 'rejected'
+                            ? 'bg-rose-50/50'
+                            : isSelected
+                              ? 'bg-blue-50/60'
+                              : 'hover:bg-slate-50'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
@@ -268,47 +410,75 @@ export function CandidatesView({
                             {cand.decision === 'rejected' && (
                               <span className="font-semibold text-rose-700">Rejected</span>
                             )}
-                            {cand.decision === 'pending' && (
-                              <span className="text-slate-500">Pending</span>
+                            {isPending && stagedChoice === 'approved' && (
+                              <span className="font-semibold text-emerald-700">Selected (✓)</span>
+                            )}
+                            {isPending && stagedChoice === 'rejected' && (
+                              <span className="font-semibold text-rose-700">Rejected (✗)</span>
+                            )}
+                            {isPending && !stagedChoice && (
+                              <span className="text-slate-400">Unticked (Reject)</span>
                             )}
                           </div>
                         </button>
 
-                        {/* Quick Tick (✓) and Cross (✗) Decision Buttons right on row */}
-                        <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedId(cand.id);
-                              onStartDecision(cand, 'approved');
-                            }}
-                            aria-label={`Approve ${cand.fullName}`}
-                            title="Approve & Send Interview Invite"
-                            className={`h-9 w-9 inline-flex items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                        {/* Tick (✓) selects for shortlist; Cross (✗) marks rejected (only while pending) */}
+                        {isPending ? (
+                          <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedId(cand.id);
+                                toggleStagedDecision(cand.id, 'approved');
+                              }}
+                              aria-label={`Add ${cand.fullName} to selected shortlist`}
+                              title="Select for Interview (Shortlist)"
+                              className={`h-9 w-9 inline-flex items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                                isTicked
+                                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                                  : 'bg-white border-slate-200 text-emerald-700 hover:bg-emerald-50 hover:border-emerald-300'
+                              }`}
+                            >
+                              <Check className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedId(cand.id);
+                                toggleStagedDecision(cand.id, 'rejected');
+                              }}
+                              aria-label={`Mark ${cand.fullName} as rejected`}
+                              title="Add to Rejected List"
+                              className={`h-9 w-9 inline-flex items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                                isCrossed
+                                  ? 'bg-rose-600 border-rose-600 text-white'
+                                  : 'bg-white border-slate-200 text-rose-700 hover:bg-rose-50 hover:border-rose-300'
+                              }`}
+                            >
+                              <X className="h-4 w-4" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 ${
                               cand.decision === 'approved'
-                                ? 'bg-emerald-600 border-emerald-600 text-white'
-                                : 'bg-white border-slate-200 text-emerald-700 hover:bg-emerald-50 hover:border-emerald-300'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
                             }`}
                           >
-                            <Check className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedId(cand.id);
-                              onStartDecision(cand, 'rejected');
-                            }}
-                            aria-label={`Reject ${cand.fullName}`}
-                            title="Reject & Send Status Email"
-                            className={`h-9 w-9 inline-flex items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                              cand.decision === 'rejected'
-                                ? 'bg-rose-600 border-rose-600 text-white'
-                                : 'bg-white border-slate-200 text-rose-700 hover:bg-rose-50 hover:border-rose-300'
-                            }`}
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        </div>
+                            {cand.decision === 'approved' ? (
+                              <>
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                <span>Approved</span>
+                              </>
+                            ) : (
+                              <>
+                                <XCircle className="h-3.5 w-3.5" />
+                                <span>Rejected</span>
+                              </>
+                            )}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </li>
@@ -351,42 +521,64 @@ export function CandidatesView({
                   )}
                 </div>
 
-                {/* Final Decision Buttons: Tick (✓) & Cross (✗) */}
-                <div className="flex items-center gap-2.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onStartDecision(selectedCandidate, 'approved')}
-                    className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 ${
-                      selectedCandidate.decision === 'approved'
-                        ? 'bg-emerald-700 text-white'
-                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    }`}
-                  >
-                    <Check className="h-4 w-4 shrink-0" />
-                    <span>
-                      {selectedCandidate.decision === 'approved'
-                        ? 'Approved (Resend)'
-                        : 'Accept & Schedule'}
-                    </span>
-                  </button>
+                {/* Final Decision Controls (hidden once decided) */}
+                {selectedCandidate.decision === 'pending' ? (
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => toggleStagedDecision(selectedCandidate.id, 'approved')}
+                      className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 ${
+                        stagedDecisions[selectedCandidate.id] === 'approved'
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      }`}
+                    >
+                      <Check className="h-4 w-4 shrink-0" />
+                      <span>
+                        {stagedDecisions[selectedCandidate.id] === 'approved'
+                          ? 'Selected (✓)'
+                          : 'Select for Interview'}
+                      </span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => onStartDecision(selectedCandidate, 'rejected')}
-                    className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600 ${
-                      selectedCandidate.decision === 'rejected'
-                        ? 'bg-rose-700 border-rose-700 text-white'
-                        : 'bg-white border-rose-300 text-rose-700 hover:bg-rose-50'
+                    <button
+                      type="button"
+                      onClick={() => toggleStagedDecision(selectedCandidate.id, 'rejected')}
+                      className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600 ${
+                        stagedDecisions[selectedCandidate.id] === 'rejected'
+                          ? 'bg-rose-700 border-rose-700 text-white'
+                          : 'bg-white border-rose-300 text-rose-700 hover:bg-rose-50'
+                      }`}
+                    >
+                      <X className="h-4 w-4 shrink-0" />
+                      <span>
+                        {stagedDecisions[selectedCandidate.id] === 'rejected'
+                          ? 'In Rejected List (✗)'
+                          : 'Reject'}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border shrink-0 ${
+                      selectedCandidate.decision === 'approved'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-rose-50 border-rose-200 text-rose-800'
                     }`}
                   >
-                    <X className="h-4 w-4 shrink-0" />
-                    <span>
-                      {selectedCandidate.decision === 'rejected'
-                        ? 'Rejected'
-                        : 'Reject'}
-                    </span>
-                  </button>
-                </div>
+                    {selectedCandidate.decision === 'approved' ? (
+                      <>
+                        <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                        <span>Decision: Approved</span>
+                      </>
+                    ) : (
+                      <>
+                        <XCircle className="h-4 w-4 text-rose-700" />
+                        <span>Decision: Rejected</span>
+                      </>
+                    )}
+                  </span>
+                )}
               </div>
 
               {/* Decision Confirmation Notice if Already Decided */}

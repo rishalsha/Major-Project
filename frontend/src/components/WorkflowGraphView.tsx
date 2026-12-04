@@ -13,8 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  PHASE_1_VIEWBOX,
-  PHASE_2_VIEWBOX,
+  UNIFIED_VIEWBOX,
   WORKFLOW_EDGES,
   WORKFLOW_NODES,
   WORKFLOW_NODE_MAP,
@@ -48,7 +47,6 @@ interface WorkflowGraphViewProps {
   onQuickSimulateDecision: (branch: 'approve' | 'reject') => void;
 }
 
-type PhaseFilter = 'both' | 'phase1' | 'phase2';
 
 function getEdgeStrokeColor(
   edge: WorkflowEdgeDefinition,
@@ -224,7 +222,6 @@ export function WorkflowGraphView({
   onGoToCandidates,
   onQuickSimulateDecision,
 }: WorkflowGraphViewProps) {
-  const [phaseView, setPhaseView] = useState<PhaseFilter>('both');
   const [pinnedNodeId, setPinnedNodeId] = useState<WorkflowNodeId | null>(null);
 
   const syncProgress = getSyncBranchProgress(workflow);
@@ -250,12 +247,7 @@ export function WorkflowGraphView({
     (n) => n.status === 'completed' || n.status === 'flagged'
   ).length;
   const flowingEdges = Object.values(workflow.edges).filter((e) => e.status === 'flowing');
-  const phase1Flowing = WORKFLOW_EDGES.some(
-    (e) => e.phase === 1 && workflow.edges[e.id].status === 'flowing'
-  );
-  const phase2Flowing = WORKFLOW_EDGES.some(
-    (e) => e.phase === 2 && workflow.edges[e.id].status === 'flowing'
-  );
+  const anyFlowing = flowingEdges.length > 0;
 
   const renderEdge = (edge: WorkflowEdgeDefinition) => {
     const rt = workflow.edges[edge.id];
@@ -617,14 +609,6 @@ export function WorkflowGraphView({
     );
   };
 
-  const phase1Nodes = WORKFLOW_NODES.filter((n) => n.phase === 1);
-  const phase1Edges = WORKFLOW_EDGES.filter((e) => e.phase === 1);
-  const phase2Nodes = WORKFLOW_NODES.filter((n) => n.phase === 2);
-  const phase2Edges = WORKFLOW_EDGES.filter((e) => e.phase === 2);
-
-  const qualityGateDone =
-    workflow.nodes.quality_gate.status === 'completed';
-
   return (
     <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5">
       {/* Header + Playback Controls */}
@@ -711,34 +695,6 @@ export function WorkflowGraphView({
                 }`}
               >
                 {spd}x
-              </button>
-            ))}
-          </div>
-
-          {/* Phase View Filter */}
-          <div
-            role="group"
-            aria-label="Workflow diagram phase view"
-            className="inline-flex items-center bg-slate-100 p-1 rounded-lg gap-0.5 max-w-full overflow-x-auto"
-          >
-            {(
-              [
-                { id: 'both', label: 'Full (1/2 + 2/2)' },
-                { id: 'phase1', label: 'Phase 1: Prep & Eval' },
-                { id: 'phase2', label: 'Phase 2: Review & Action' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setPhaseView(opt.id)}
-                className={`px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  phaseView === opt.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {opt.label}
               </button>
             ))}
           </div>
@@ -878,171 +834,93 @@ export function WorkflowGraphView({
 
       {/* Main Split: Interactive DAG Canvas + Node State Payload Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <div className="xl:col-span-9 space-y-5">
-          {/* PHASE 1 SVG CANVAS */}
-          {(phaseView === 'both' || phaseView === 'phase1') && (
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3 border-b border-slate-200 bg-blue-950 text-white flex items-center justify-between gap-4">
-                <h2 className="font-display text-sm font-semibold tracking-tight">
-                  HireIQ Workflow (1/2): Parallel Preparation and Evaluation
-                </h2>
-                <span className="font-mono text-xs text-blue-200 tabular-nums whitespace-nowrap">
-                  {workflow.phase1Complete
-                    ? 'Phase 1 Complete'
-                    : activeRunningNode?.phase === 1
+        <div className="xl:col-span-9">
+          {/* UNIFIED WORKFLOW SVG CANVAS */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3 border-b border-slate-200 bg-blue-950 text-white flex items-center justify-between gap-4">
+              <h2 className="font-display text-sm font-semibold tracking-tight">
+                HireIQ End-to-End LangGraph Workflow: Parallel Preparation, Evaluation, Review & Action
+              </h2>
+              <span className="font-mono text-xs text-blue-200 tabular-nums whitespace-nowrap">
+                {workflow.completed
+                  ? 'Persisted to SQLite & Dashboard'
+                  : workflow.awaitingRecruiterDecision
+                    ? 'Paused at Recruiter Decision'
+                    : activeRunningNode
                       ? `Active: ${activeRunningNode.title}`
-                      : phase1Flowing
+                      : anyFlowing
                         ? 'Propagating state...'
-                        : 'Ready'}
-                </span>
-              </div>
+                        : workflow.phase1Complete
+                          ? 'Phase 1 Complete'
+                          : 'Ready'}
+              </span>
+            </div>
 
-              <div className="workflow-canvas-grid overflow-x-auto p-3">
-                <svg
-                  data-testid="workflow-phase1-svg"
-                  viewBox={`0 0 ${PHASE_1_VIEWBOX.width} ${PHASE_1_VIEWBOX.height}`}
-                  className="w-full min-w-[820px] h-auto block"
-                  role="img"
-                  aria-label="HireIQ Workflow Phase 1: Parallel Preparation and Evaluation graph"
+            <div className="workflow-canvas-grid overflow-x-auto p-3">
+              <svg
+                data-testid="workflow-unified-svg"
+                viewBox={`0 0 ${UNIFIED_VIEWBOX.width} ${UNIFIED_VIEWBOX.height}`}
+                className="w-full min-w-[820px] h-auto block"
+                role="img"
+                aria-label="HireIQ Unified End-to-End Multi-Agent Workflow graph"
+              >
+                {/* Parallel Branch Bracket Highlight */}
+                <rect
+                  x={236}
+                  y={8}
+                  width={416}
+                  height={306}
+                  rx={14}
+                  fill="#eff6ff"
+                  fillOpacity={0.45}
+                  stroke="#bfdbfe"
+                  strokeWidth={1}
+                  strokeDasharray="5 4"
+                />
+                <text
+                  x={448}
+                  y={24}
+                  className="font-mono text-[9.5px] font-semibold select-none"
+                  fill="#2563eb"
                 >
-                  {/* Parallel Branch Bracket Highlight */}
-                  <rect
-                    x={236}
-                    y={8}
-                    width={416}
-                    height={306}
-                    rx={14}
-                    fill="#eff6ff"
-                    fillOpacity={0.45}
-                    stroke="#bfdbfe"
-                    strokeWidth={1}
-                    strokeDasharray="5 4"
-                  />
-                  <text
-                    x={448}
-                    y={24}
-                    className="font-mono text-[9.5px] font-semibold select-none"
-                    fill="#2563eb"
-                  >
-                    Parallel Fan-Out (3 concurrent branches)
-                  </text>
+                  Parallel Fan-Out (3 concurrent branches)
+                </text>
 
-                  {/* Connector to Phase 2 Continuation Capsule */}
-                  <g>
-                    <path
-                      d="M 248 381 L 192 381"
-                      fill="none"
-                      stroke={qualityGateDone ? '#1e3a8a' : '#dbe3ee'}
-                      strokeWidth={6}
-                      strokeLinecap="round"
-                    />
-                    <polygon
-                      points="192,381 200,377 200,385"
-                      fill={qualityGateDone ? '#1e3a8a' : '#cbd5e1'}
-                    />
-                    <rect
-                      x={24}
-                      y={349}
-                      width={168}
-                      height={64}
-                      rx={32}
-                      fill={qualityGateDone ? '#1e3a8a' : '#334155'}
-                    />
-                    <foreignObject x={34} y={355} width={148} height={52}>
-                      <div className="h-full flex flex-col items-center justify-center text-center leading-tight text-white">
-                        <span className="font-display text-[10.5px] font-bold">
-                          PASS / FLAG
-                        </span>
-                        <span className="text-[9px] text-blue-100 mt-0.5">
-                          Continues in Workflow (2/2)
-                        </span>
-                      </div>
-                    </foreignObject>
-                  </g>
-
-                  {/* Render All Phase 1 Progress-Bar Edges */}
-                  {phase1Edges.map(renderEdge)}
-
-                  {/* Render All Phase 1 Nodes */}
-                  {phase1Nodes.map((n) => renderNode(n))}
-                </svg>
-              </div>
-            </section>
-          )}
-
-          {/* PHASE 2 SVG CANVAS */}
-          {(phaseView === 'both' || phaseView === 'phase2') && (
-            <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-5 py-3 border-b border-slate-200 bg-blue-950 text-white flex items-center justify-between gap-4">
-                <h2 className="font-display text-sm font-semibold tracking-tight">
-                  HireIQ Workflow (2/2): Decisions, Human Review, and Action
-                </h2>
-                <span className="font-mono text-xs text-blue-200 tabular-nums whitespace-nowrap">
-                  {workflow.completed
-                    ? 'Persisted to SQLite & Dashboard'
-                    : workflow.awaitingRecruiterDecision
-                      ? 'Paused at Recruiter Decision'
-                      : activeRunningNode?.phase === 2
-                        ? `Active: ${activeRunningNode.title}`
-                        : phase2Flowing || workflow.phase1Complete
-                          ? 'Propagating Phase 2...'
-                          : 'Waiting for Phase 1'}
-                </span>
-              </div>
-
-              <div className="workflow-canvas-grid overflow-x-auto p-3">
-                <svg
-                  data-testid="workflow-phase2-svg"
-                  viewBox={`0 0 ${PHASE_2_VIEWBOX.width} ${PHASE_2_VIEWBOX.height}`}
-                  className="w-full min-w-[820px] h-auto block"
-                  role="img"
-                  aria-label="HireIQ Workflow Phase 2: Decisions, Human Review, and Action graph"
+                {/* Subtle Phase Divider */}
+                <line
+                  x1={20}
+                  y1={444}
+                  x2={1100}
+                  y2={444}
+                  stroke="#e2e8f0"
+                  strokeWidth={1}
+                  strokeDasharray="6 4"
+                />
+                <text
+                  x={28}
+                  y={438}
+                  className="font-mono text-[9.5px] font-semibold select-none"
+                  fill="#64748b"
                 >
-                  {/* Continuation Capsule from Workflow 1/2 -> Phase 2 Quality Gate */}
-                  <g>
-                    <rect
-                      x={24}
-                      y={32}
-                      width={158}
-                      height={62}
-                      rx={31}
-                      fill={qualityGateDone ? '#1e3a8a' : '#334155'}
-                    />
-                    <foreignObject x={34} y={38} width={138} height={50}>
-                      <div className="h-full flex flex-col items-center justify-center text-center leading-tight text-white">
-                        <span className="font-display text-[10.5px] font-bold">
-                          Continued from
-                        </span>
-                        <span className="text-[9px] text-blue-100 mt-0.5">
-                          Workflow (1/2)
-                        </span>
-                      </div>
-                    </foreignObject>
-                    <path
-                      d="M 182 63 L 224 63"
-                      fill="none"
-                      stroke={qualityGateDone ? '#1e3a8a' : '#dbe3ee'}
-                      strokeWidth={6}
-                      strokeLinecap="round"
-                    />
-                    <polygon
-                      points="224,63 216,59 216,67"
-                      fill={qualityGateDone ? '#1e3a8a' : '#cbd5e1'}
-                    />
-                  </g>
+                  Phase 1: Parallel Preparation & Evaluation
+                </text>
+                <text
+                  x={28}
+                  y={460}
+                  className="font-mono text-[9.5px] font-semibold select-none"
+                  fill="#64748b"
+                >
+                  Phase 2: Human Review, Scheduling & Action
+                </text>
 
-                  {/* Render All Phase 2 Progress-Bar Edges */}
-                  {phase2Edges.map(renderEdge)}
+                {/* Render All Unified Edges */}
+                {WORKFLOW_EDGES.map(renderEdge)}
 
-                  {/* Shared Quality Gate Reference Diamond in Phase 2 */}
-                  {renderNode(WORKFLOW_NODE_MAP.quality_gate, { x: 224, y: 22 })}
-
-                  {/* Render All Phase 2 Nodes */}
-                  {phase2Nodes.map((n) => renderNode(n))}
-                </svg>
-              </div>
-            </section>
-          )}
+                {/* Render All Unified Nodes */}
+                {WORKFLOW_NODES.map((n) => renderNode(n))}
+              </svg>
+            </div>
+          </section>
         </div>
 
         {/* Right Side: Live LangGraph Shared State Inspector & Propagation Feed */}

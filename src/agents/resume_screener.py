@@ -1,6 +1,7 @@
 import os
 import json
-from typing import Dict, List, Any
+import re
+from typing import Dict, List, Any, Optional
 from src.utils.file_parser import ResumeParser
 from src.utils.llm_helper import LLMHelper
 
@@ -99,4 +100,160 @@ class ResumeScreeningAgent:
                 "ineligible_count": len(ineligible_resumes),
                 "error_count": len(errors)
             }
+        }
+
+    def _heuristic_anonymized_screen(
+        self,
+        candidate: Dict[str, Any],
+        jd_analysis: Dict[str, Any],
+        job_description: str,
+    ) -> Dict[str, Any]:
+        """Deterministic semantic/keyword + evidence fallback when LLM is disabled or unavailable."""
+        anon_text = candidate.get("anonymized_text", "")
+        skills = candidate.get("skills", [])
+        requirements = jd_analysis.get("requirements") or []
+        if not requirements and job_description:
+            requirements = [
+                token
+                for token in ("python", "sql", "fastapi", "react", "docker", "aws", "git", "machine learning", "langgraph")
+                if token in job_description.lower()
+            ]
+
+        lower_text = anon_text.lower()
+        evidence: List[Dict[str, str]] = []
+        missing_evidence: List[str] = []
+        lines = [line.strip() for line in anon_text.splitlines() if line.strip()]
+
+        stopwords = {"and", "or", "the", "for", "with", "from", "into", "that", "this", "using", "in", "on", "at", "of", "to", "by"}
+        for req in requirements[:8]:
+            req_tokens = [
+                t for t in re.split(r"[^a-z0-9+#.]+", req.lower())
+                if len(t) >= 2 and t not in stopwords
+            ]
+            matched_line = None
+            for line in lines:
+                l_low = line.lower()
+                if "[cand-" in l_low and l_low.strip().startswith("[cand-"):
+                    continue
+                if any(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", l_low) for tok in req_tokens[:5]):
+                    matched_line = line[:180]
+                    break
+            if matched_line:
+                evidence.append({
+                    "criterion": req,
+                    "quote": matched_line,
+                    "match_strength": "strong" if len(req_tokens) <= 2 else "moderate",
+                })
+            else:
+                missing_evidence.append(req)
+
+        # Fallback evidence from skills if requirements were empty
+        if not requirements and skills:
+            for sk in skills[:5]:
+                evidence.append({
+                    "criterion": sk,
+                    "quote": f"Demonstrated skill: {sk}",
+                    "match_strength": "moderate",
+                })
+
+        match_ratio = (len(evidence) / max(len(requirements), 1)) if requirements else (0.75 if skills else 0.3)
+        exp_years = float(candidate.get("experience_years", 0) or 0)
+        overall_score = round(min(10.0, max(2.0, 4.0 + match_ratio * 4.5 + min(exp_years, 5) * 0.3)), 2)
+        eligible = len(evidence) >= 1 or len(skills) >= 2
+        confidence_score = round(min(0.95, 0.5 + 0.1 * len(evidence) - 0.05 * len(missing_evidence)), 2)
+        confidence_score = max(0.35, confidence_score)
+
+        return {
+            "candidate_uid": candidate["candidate_uid"],
+            "file": candidate.get("file", ""),
+            "filename": candidate.get("filename", ""),
+            "eligible": eligible,
+            "reason": (
+                f"Matched {len(evidence)} criteria with evidence ({len(skills)} skills extracted)."
+                if eligible
+                else "Insufficient evidence of required skills in anonymized resume."
+            ),
+            "meets_minimum_requirements": eligible,
+            "critical_missing_requirements": missing_evidence[:3],
+            "overall_score": overall_score,
+            "confidence_score": confidence_score,
+            "evidence": evidence,
+            "missing_evidence": missing_evidence,
+            "candidate_info": {
+                "name": candidate["candidate_uid"],  # Strictly anonymized during screening
+                "email": "[REDACTED_EMAIL]",
+                "phone": "[REDACTED_PHONE]",
+                "total_experience": f"{exp_years} years",
+                "current_role": (candidate.get("experience_highlights") or ["Candidate"])[0][:80],
+            },
+            "skills_summary": {
+                "skills": skills,
+                "certifications": [],
+            },
+            "anonymized": True,
+        }
+
+    def screen_anonymized_candidates(
+        self,
+        anonymized_candidates: List[Dict[str, Any]],
+        jd_analysis: Dict[str, Any],
+        job_description: str,
+    ) -> Dict[str, Any]:
+        """
+        2. Resume Screening Agent (Workflow 1/2)
+        Performs semantic matching + evidence extraction exclusively on anonymized resumes.
+        """
+        eligible_candidates: List[Dict[str, Any]] = []
+        ineligible_candidates: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+
+        for candidate in anonymized_candidates:
+            uid = candidate["candidate_uid"]
+            anon_text = candidate.get("anonymized_text", "")
+            if not anon_text:
+                errors.append({"candidate_uid": uid, "reason": "Empty anonymized resume", "error": True})
+                continue
+
+            result: Optional[Dict[str, Any]] = None
+            if self.use_llm and hasattr(self, "llm_helper") and self.llm_helper.is_available():
+                llm_res = self.llm_helper.screen_eligibility(anon_text, job_description)
+                if not llm_res.get("error") and "Request failed" not in llm_res.get("reason", ""):
+                    # Enforce anonymization: scrub PII fields from screening output
+                    llm_res["candidate_uid"] = uid
+                    llm_res["file"] = candidate.get("file", "")
+                    llm_res["filename"] = candidate.get("filename", "")
+                    llm_res["anonymized"] = True
+                    c_info = llm_res.setdefault("candidate_info", {})
+                    c_info["name"] = uid
+                    c_info["email"] = "[REDACTED_EMAIL]"
+                    c_info["phone"] = "[REDACTED_PHONE]"
+                    if not llm_res.get("skills_summary", {}).get("skills"):
+                        llm_res.setdefault("skills_summary", {})["skills"] = candidate.get("skills", [])
+                    # Backfill evidence heuristically if LLM returned empty evidence list
+                    if not llm_res.get("evidence"):
+                        fallback = self._heuristic_anonymized_screen(candidate, jd_analysis, job_description)
+                        llm_res["evidence"] = fallback["evidence"]
+                        llm_res.setdefault("missing_evidence", fallback["missing_evidence"])
+                        llm_res.setdefault("confidence_score", fallback["confidence_score"])
+                        llm_res.setdefault("overall_score", fallback["overall_score"])
+                    result = llm_res
+
+            if result is None:
+                result = self._heuristic_anonymized_screen(candidate, jd_analysis, job_description)
+
+            if result.get("eligible"):
+                eligible_candidates.append(result)
+            else:
+                ineligible_candidates.append(result)
+
+        return {
+            "eligible_candidates": eligible_candidates,
+            "ineligible_candidates": ineligible_candidates,
+            "errors": errors,
+            "summary": {
+                "total_screened": len(anonymized_candidates),
+                "eligible_count": len(eligible_candidates),
+                "ineligible_count": len(ineligible_candidates),
+                "error_count": len(errors),
+            },
         }

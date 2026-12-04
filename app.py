@@ -404,7 +404,7 @@ def extract_text_from_image_with_vision(image_file) -> str:
         
         # STEP 5: Call Vision API
         response = client.chat.completions.create(
-            model="gemini-2.0-flash",
+            model=get_gemini_model("gemini-2.5-flash"),
             messages=[
                 {
                     "role": "user",

@@ -1,0 +1,6 @@
+{
+  "name": "HireIQ",
+  "description": "Intelligent multi-agent automated hiring assistant with live LangGraph workflow visualization, fairness auditing, and candidate decision studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

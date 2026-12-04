@@ -3,15 +3,19 @@ import os
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
 
-from src.utils.llm_helper import get_gemini_client, get_gemini_model
+from src.utils.llm_helper import get_gemini_client, get_gemini_model, get_gemini_api_key
 
 load_dotenv()
 
 class CandidateRankingAgent:
     def __init__(self):
-        self.client = get_gemini_client()
+        self.api_key = get_gemini_api_key()
+        self.client = get_gemini_client() if self.api_key else None
         self.model = get_gemini_model("gemini-3.8-flash")
-        print("✅ Candidate Ranking Agent configured with Gemini semantic analysis.")
+        if self.client:
+            print("✅ Candidate Ranking Agent configured with Gemini semantic analysis.")
+        else:
+            print("⚠️ Candidate Ranking Agent running in deterministic fallback mode (no GEMINI_API_KEY).")
     
     def rank_candidates(self, ranking_input: Dict) -> Optional[Dict]:
         """
@@ -22,8 +26,15 @@ class CandidateRankingAgent:
         """
         print("\n🎯 Starting SEMANTIC Candidate Ranking...")
         
-        # Load job description for semantic analysis
-        job_description = self._load_job_description()
+        # Load job description & dynamic weights
+        jd_analysis = ranking_input.get("jd_analysis", {})
+        job_description = ranking_input.get("job_description") or self._load_job_description()
+        scoring_weights = jd_analysis.get("scoring_weights") or {
+            "resume": 0.30,
+            "skills": 0.25,
+            "experience": 0.15,
+            "verification": 0.30,
+        }
         
         # Extract candidates based on workflow decision
         candidates_data = self._extract_candidates_based_on_workflow(ranking_input)
@@ -37,7 +48,8 @@ class CandidateRankingAgent:
         # Rank candidates with semantic analysis
         ranked_candidates = []
         for i, candidate in enumerate(candidates_data, 1):
-            print(f"   🔍 Analyzing candidate {i}/{len(candidates_data)}: {candidate.get('name', 'Unknown')}")
+            uid = candidate.get("candidate_uid") or candidate.get("name", f"CAND-{i:03d}")
+            print(f"   🔍 Analyzing candidate {i}/{len(candidates_data)}: {uid}")
             
             # Semantic analysis
             semantic_skills_score = self._semantic_skills_match(
@@ -51,21 +63,34 @@ class CandidateRankingAgent:
             )
             
             # Get base scores
-            verification_score = candidate.get("verification_score", 0)
-            resume_score = candidate.get("score", 5.0)
+            verification_score = float(candidate.get("verification_score", 0) or 0)
+            resume_score = float(candidate.get("score", 5.0) or 5.0)
             
-            # Calculate comprehensive semantic score
+            # Calculate comprehensive semantic score using dynamic JD weights
             comprehensive_score = self._calculate_semantic_score(
                 verification_score=verification_score,
                 resume_score=resume_score,
                 semantic_skills_score=semantic_skills_score,
-                semantic_experience_score=semantic_experience_score
+                semantic_experience_score=semantic_experience_score,
+                weights=scoring_weights,
+            )
+
+            evidence = candidate.get("evidence", [])
+            missing_evidence = candidate.get("missing_evidence", [])
+            confidence_score = float(candidate.get("confidence_score", 0.8))
+            verified_claims = candidate.get("verified_claims", [])
+
+            explanation_summary = (
+                f"Weighted score {comprehensive_score}/10 based on resume fit ({resume_score}/10), "
+                f"skills alignment ({semantic_skills_score}/10), and experience fit ({semantic_experience_score}/10)"
+                + (f", plus verification ({verification_score}/10)." if verification_score > 0 else ".")
             )
             
             # Create ranked candidate
             ranked_candidate = {
-                "name": candidate.get("name", f"Candidate {i}"),
-                "candidate_name": candidate.get("name", f"Candidate {i}"),
+                "candidate_uid": uid,
+                "name": candidate.get("name", uid),
+                "candidate_name": candidate.get("name", uid),
                 "comprehensive_score": comprehensive_score,
                 "semantic_scores": {
                     "verification": verification_score,
@@ -73,10 +98,28 @@ class CandidateRankingAgent:
                     "skills_semantic": semantic_skills_score,
                     "experience_semantic": semantic_experience_score
                 },
+                "weights_applied": scoring_weights,
                 "skills": candidate.get("skills", []),
                 "experience_years": candidate.get("experience_years", 0),
                 "email": candidate.get("email", ""),
                 "verification_score": verification_score,
+                "verified_claims": verified_claims,
+                "verification_details": candidate.get("verification_details", {}),
+                "evidence": evidence,
+                "missing_evidence": missing_evidence,
+                "confidence_score": confidence_score,
+                "explanations": {
+                    "summary": explanation_summary,
+                    "score_breakdown": {
+                        "resume": resume_score,
+                        "skills_semantic": semantic_skills_score,
+                        "experience_semantic": semantic_experience_score,
+                        "verification": verification_score,
+                    },
+                    "strengths": [e.get("criterion", "") for e in evidence[:5] if isinstance(e, dict)],
+                    "gaps": missing_evidence[:5],
+                    "verified_claims": verified_claims,
+                },
                 "source": candidate.get("source", "unknown"),
                 "semantic_analysis": True
             }
@@ -108,36 +151,68 @@ class CandidateRankingAgent:
         # Check what data is available
         has_verified_candidates = "verified_candidates" in ranking_input and ranking_input["verified_candidates"]
         has_screening_results = "screening_results" in ranking_input and ranking_input["screening_results"]
-        
+        verification_by_uid = ranking_input.get("verification_details_by_uid", {})
+
         print(f"   🔍 Input Analysis:")
         print(f"      • Has verified_candidates: {has_verified_candidates}")
         print(f"      • Has screening_results: {has_screening_results}")
-        
-        # SCENARIO 1: BACKGROUND VERIFICATION WAS PERFORMED (Technical role)
+
+        # Preferred path when screening_results exist: preserve ALL eligible candidates and enrich with verification
+        if has_screening_results:
+            screening_results = ranking_input["screening_results"]
+            eligible_candidates = screening_results.get("eligible_candidates", [])
+            verified_lookup = {}
+            for vc in ranking_input.get("verified_candidates", []) or []:
+                key = vc.get("candidate_uid") or vc.get("name", "")
+                if key:
+                    verified_lookup[key] = vc
+
+            for candidate in eligible_candidates:
+                candidate_info = candidate.get("candidate_info", {})
+                uid = candidate.get("candidate_uid") or candidate_info.get("name", "Unknown")
+                verif = verification_by_uid.get(uid) or verified_lookup.get(uid) or {}
+                verif_score = float(verif.get("verification_score", 0) or 0)
+                candidates.append({
+                    "candidate_uid": uid,
+                    "name": candidate_info.get("name", uid),
+                    "email": candidate_info.get("email", ""),
+                    "score": candidate.get("overall_score", 5.0),
+                    "skills": candidate.get("skills_summary", {}).get("skills", []),
+                    "experience_years": candidate_info.get("total_experience", "0"),
+                    "evidence": candidate.get("evidence", []),
+                    "missing_evidence": candidate.get("missing_evidence", []),
+                    "confidence_score": candidate.get("confidence_score", 0.8),
+                    "verification_score": verif_score,
+                    "verified_claims": verif.get("verified_claims", []),
+                    "verification_details": verif if verif else {},
+                    "source": "background_and_screening" if verif_score > 0 else "screening_only",
+                })
+            return candidates
+
+        # Legacy path: only verified_candidates provided
         if has_verified_candidates:
-            print("   📋 WORKFLOW: Background verification performed → Using ONLY verified candidates")
+            print("   📋 WORKFLOW: Using verified candidates")
             verified_candidates = ranking_input["verified_candidates"]
             
             for candidate in verified_candidates:
                 candidate_name = candidate.get("name", "Unknown")
                 verification_score = candidate.get("verification_score", 0)
                 
-                # Try to enrich with screening data
                 screening_data = self._get_screening_data_for_candidate(candidate_name, ranking_input)
                 
                 candidate_data = {
+                    "candidate_uid": candidate.get("candidate_uid", candidate_name),
                     "name": candidate_name,
                     "verification_score": verification_score,
+                    "verified_claims": candidate.get("verified_claims", []),
                     "source": "background_verification"
                 }
                 
                 if screening_data:
-                    # Enrich with screening data
                     candidate_data.update(screening_data)
                     candidate_data["source"] = "background_and_screening"
                 else:
-                    # Only background data available
-                    candidate_data["score"] = 5.0  # Default score
+                    candidate_data["score"] = 5.0
                     candidate_data["skills"] = []
                     candidate_data["experience_years"] = 0
                     candidate_data["email"] = ""
@@ -145,27 +220,6 @@ class CandidateRankingAgent:
                 candidates.append(candidate_data)
             
             print(f"      ✅ Using {len(candidates)} verified candidates from background check")
-        
-        # SCENARIO 2: NO BACKGROUND VERIFICATION (Non-technical role or background skipped)
-        elif has_screening_results:
-            print("   📋 WORKFLOW: No background verification → Using ALL eligible screening candidates")
-            screening_results = ranking_input["screening_results"]
-            eligible_candidates = screening_results.get("eligible_candidates", [])
-            
-            for candidate in eligible_candidates:
-                candidate_info = candidate.get("candidate_info", {})
-                candidate_data = {
-                    "name": candidate_info.get("name", "Unknown"),
-                    "email": candidate_info.get("email", ""),
-                    "score": candidate.get("overall_score", 5.0),
-                    "skills": candidate.get("skills_summary", {}).get("skills", []),
-                    "experience_years": candidate_info.get("total_experience", "0"),
-                    "verification_score": 0,  # No verification for non-technical roles
-                    "source": "screening_only"
-                }
-                candidates.append(candidate_data)
-            
-            print(f"      ✅ Using {len(candidates)} eligible candidates from screening")
         
         # SCENARIO 3: Fallback - read from files if no input provided
         else:
@@ -258,6 +312,10 @@ class CandidateRankingAgent:
         """
         if not candidate_skills or not job_description:
             return 5.0  # Default score
+        if not self.client:
+            jd_low = job_description.lower()
+            matched = sum(1 for s in candidate_skills if str(s).lower() in jd_low)
+            return round(min(10.0, 4.5 + matched * 1.1), 2)
         
         try:
             # Prepare skills as text
@@ -327,9 +385,9 @@ class CandidateRankingAgent:
         except:
             exp_num = 0.0
 
-        if not job_description:
+        if not job_description or not self.client:
             # Fallback: linear scaling
-            return min(exp_num * 0.8, 10.0)
+            return round(min(10.0, max(3.0, 4.0 + exp_num * 0.9)), 2)
         
         try:
             prompt = f"""
@@ -383,40 +441,36 @@ class CandidateRankingAgent:
     def _calculate_semantic_score(self, **scores) -> float:
         """
         Calculate comprehensive semantic score
-        Dynamically weights based on available data
+        Dynamically weights based on JD scoring_weights and available data.
         """
-        verification_score = scores.get("verification_score", 0)
-        resume_score = scores.get("resume_score", 0)
-        semantic_skills_score = scores.get("semantic_skills_score", 5.0)
-        semantic_experience_score = scores.get("semantic_experience_score", 5.0)
+        verification_score = float(scores.get("verification_score", 0) or 0)
+        resume_score = float(scores.get("resume_score", 0) or 0)
+        semantic_skills_score = float(scores.get("semantic_skills_score", 5.0) or 5.0)
+        semantic_experience_score = float(scores.get("semantic_experience_score", 5.0) or 5.0)
+        custom_weights = scores.get("weights") or {}
         
-        # Determine which scores are available
         available_scores = []
         weights = []
         
         if verification_score > 0:
             available_scores.append(verification_score)
-            weights.append(0.3)  # 30% for verification
+            weights.append(float(custom_weights.get("verification", 0.3)))
         
         if resume_score > 0:
             available_scores.append(resume_score)
-            weights.append(0.3)  # 30% for resume
+            weights.append(float(custom_weights.get("resume", 0.3)))
         
-        # Always include semantic scores
         available_scores.append(semantic_skills_score)
-        weights.append(0.25)  # 25% for semantic skills
+        weights.append(float(custom_weights.get("skills", 0.25)))
         
         available_scores.append(semantic_experience_score)
-        weights.append(0.15)  # 15% for semantic experience
+        weights.append(float(custom_weights.get("experience", 0.15)))
         
-        # Normalize weights to sum to 1
         total_weight = sum(weights)
         if total_weight > 0:
-            weights = [w/total_weight for w in weights]
+            weights = [w / total_weight for w in weights]
         
-        # Calculate weighted average
         weighted_sum = sum(score * weight for score, weight in zip(available_scores, weights))
-        
         return round(weighted_sum, 2)
     
     def _load_job_description(self) -> str:

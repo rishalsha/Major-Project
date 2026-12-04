@@ -2,26 +2,31 @@ import os
 import json
 import requests
 import re
+from pathlib import Path
 from dotenv import load_dotenv
 from typing import Dict, Any, List, Optional
 
+_PROJECT_ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
+load_dotenv(dotenv_path=_PROJECT_ENV_PATH)
 load_dotenv()
 
 
 def load_key_from_env_file() -> Optional[str]:
     """Try to load a Gemini API key from .env directly"""
+    if os.getenv("HIREIQ_DISABLE_LLM") == "1":
+        return None
     try:
-        if os.path.exists('.env'):
-            with open('.env', 'r', encoding='utf-8') as f:
-                content = f.read()
-            patterns = [
-                r'GEMINI_API_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?',
-                r'GOOGLE_API_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?',
-            ]
-            for pat in patterns:
-                m = re.search(pat, content, re.IGNORECASE)
-                if m:
-                    return m.group(1).strip()
+        for env_path in (Path(".env"), _PROJECT_ENV_PATH):
+            if env_path.exists():
+                content = env_path.read_text(encoding="utf-8")
+                patterns = [
+                    r'GEMINI_API_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?',
+                    r'GOOGLE_API_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?',
+                ]
+                for pat in patterns:
+                    m = re.search(pat, content, re.IGNORECASE)
+                    if m:
+                        return m.group(1).strip()
     except Exception as e:
         print(f"⚠️ Error reading .env file: {e}")
     return None
@@ -29,6 +34,8 @@ def load_key_from_env_file() -> Optional[str]:
 
 def get_gemini_api_key() -> Optional[str]:
     """Retrieve Gemini API key from environment or .env file"""
+    if os.getenv("HIREIQ_DISABLE_LLM") == "1":
+        return None
     key = os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY')
     if not key or key in ("your_actual_api_key_here", "your_gemini_api_key"):
         file_key = load_key_from_env_file()
@@ -127,10 +134,11 @@ class GeminiCompletions:
 
         generation_config: Dict[str, Any] = {
             "temperature": temperature,
+            "thinkingConfig": {"thinkingBudget": 0},
         }
 
         if max_tokens is not None:
-            generation_config["maxOutputTokens"] = max_tokens
+            generation_config["maxOutputTokens"] = max(max_tokens, 2048)
 
         if response_format and response_format.get("type") == "json_object":
             generation_config["responseMimeType"] = "application/json"
@@ -146,7 +154,14 @@ class GeminiCompletions:
             }
 
         url = f"{self._client.base_url}/models/{model_name}:generateContent?key={self._client.api_key}"
-        response = requests.post(url, json=payload, timeout=120)
+        response = None
+        for attempt in range(3):
+            response = requests.post(url, json=payload, timeout=120)
+            if response.ok or response.status_code not in (429, 500, 502, 503, 504):
+                break
+            if attempt < 2:
+                import time
+                time.sleep(1.5 * (attempt + 1))
 
         if not response.ok:
             raise Exception(f"Gemini request failed ({response.status_code}): {response.text}")
@@ -183,7 +198,7 @@ def get_gemini_client():
 class LLMHelper:
     def __init__(self):
         self.api_key = get_gemini_api_key()
-        self.model = get_gemini_model("gemini-2.0-flash")
+        self.model = get_gemini_model("gemini-2.5-flash")
         self.base_url = get_gemini_base_url()
         self.client = get_gemini_client()
         
@@ -293,8 +308,14 @@ class LLMHelper:
             "reason": "brief explanation focusing on MUST HAVE criteria",
             "meets_minimum_requirements": true/false,
             "critical_missing_requirements": ["list if any"],
+            "overall_score": 7.5,
+            "confidence_score": 0.85,
+            "evidence": [
+                {{"criterion": "matched skill or requirement", "quote": "exact supporting snippet from resume", "match_strength": "strong|moderate|weak"}}
+            ],
+            "missing_evidence": ["JD requirements lacking clear evidence in resume"],
             "candidate_info": {{
-                "name": "extracted full name",
+                "name": "extracted full name or anonymized candidate ID",
                 "email": "extracted email",
                 "phone": "extracted phone number",
                 "location": "extracted location if available",
@@ -349,6 +370,10 @@ class LLMHelper:
             
             # Add profile links to the result
             json_result["profile_links"] = profile_links
+            json_result.setdefault("evidence", [])
+            json_result.setdefault("missing_evidence", [])
+            json_result.setdefault("confidence_score", 0.8 if json_result.get("eligible") else 0.75)
+            json_result.setdefault("overall_score", 7.0 if json_result.get("eligible") else 3.0)
             
             print(f"   ✅ Screening completed")
             return json_result

@@ -1,228 +1,102 @@
-# 🤖 HireIQ - Comprehensive System Architecture & AI Developer Guide
+# HireIQ - Comprehensive System Architecture & Developer Guide
 
 ## 1. Executive Summary & Purpose
-**HireIQ** ("Smart Hiring, Zero Effort") is an automated, AI-driven recruitment platform. It leverages **LangGraph**, **Streamlit**, and **Gemini models** to perform end-to-end recruitment workflows:
-- Conversational Job Description (JD) parsing & confirmation.
-- Bulk resume parsing & qualification screening.
-- Automated technical background verification using the public GitHub API.
-- Multi-factor semantic scoring & candidate ranking using Chain-of-Thought (CoT) reasoning.
-- Calendar availability parsing (`iCal`/Google Calendar) and rank-prioritized interview scheduling.
-- Automated SMTP notification & interview invitation emails.
+**HireIQ** ("Smart Hiring, Zero Effort") is a multi-agent AI recruitment platform powered by **LangGraph**, **FastAPI**, **React + Vite**, **SQLite**, and **Google Gemini**. It executes a two-phase recruitment workflow:
+1. **Workflow 1/2 — Parallel Preparation & Evaluation**:
+   - Concurrent execution of JD Analysis, Resume Parsing + PII Anonymization, and Input Validation / Deduplication.
+   - Barrier synchronization (`sync_join`), anonymized evidence-backed screening, conditional live web/GitHub background verification, dynamic weighted ranking with explanations, counterfactual fairness auditing, and a Quality/Fairness Gate (`PASS` vs `FLAG / LOW CONFIDENCE`).
+2. **Workflow 2/2 — Decisions, Human Review & Completion**:
+   - Manual Review Queue & Human-in-the-Loop (`awaiting_review`) pause/resume via FastAPI.
+   - Recruiter decisions (`APPROVE INTERVIEW`, `REJECT`, `HOLD`) routing into rank-prioritized iCal interview scheduling, slot confirmation / re-availability loop, SMTP/test-mode email communication, and SQLite audit persistence for the Dashboard.
 
 ---
 
 ## 2. Directory & File Sitemap
 
-```
+```text
 HireIQ/
-├── app.py                          # Streamlit UI, auth, session history, dashboard, page rendering
-├── chat_jd_confirmation.py         # Chat-based state machine for interactive JD detail confirmation
-├── orchestration.py                 # LangGraph dynamic workflow definition & node execution
-├── database.py                     # SQLite database management, schemas, bcrypt auth, session queries
-├── requirements.txt                # Project dependencies (Streamlit, Gemini client, LangGraph, PyPDF2, etc.)
+├── api/
+│   └── server.py                       # FastAPI server (Auth, JD, Workflows, SSE, Dashboard, Sample Data)
 ├── config/
-│   ├── workflow_config.py          # Dataclasses & enums for workflow pipeline configurations
-│   ├── email_templates.json        # HTML/Text email templates for in-person and online interviews
-│   ├── calendar_config.json        # iCal scheduling preferences (timezones, durations, buffer times)
-│   └── smtp_config.json            # SMTP server configurations for sending emails
-└── src/
-   ├── agents/
-   │   ├── resume_screener.py      # Resumes screening against JD criteria
-   │   ├── background_analyzer.py  # GitHub API-based verification (profiles, repos, followers)
-   │   ├── candidate_ranker.py     # Multi-criteria semantic scoring & candidate ranking
-   │   ├── calendar_scheduling_agent.py # iCal calendar slot search & rank-based allocation
-   │   └── communication_agent.py  # Real SMTP email invitation dispatcher
-   └── utils/
-      ├── file_parser.py          # PDF and DOCX text extraction utilities
-      ├── jd_analyzer.py          # Semantic LLM JD parser & workflow reasoner
-      └── llm_helper.py           # Native Gemini API helper, JSON cleaner, and prompt helpers
+│   ├── workflow_config.py              # Dataclasses & enums for workflow pipeline configuration
+│   ├── email_templates.json            # Templates for online, in-person, rejected, and hold emails
+│   ├── calendar_config.json            # iCal scheduling preferences (timezone, duration, buffer, work hours)
+│   └── smtp_config.json                # SMTP configuration (overridden by .env if provided)
+├── frontend/                           # React 19 + TypeScript + Vite + Tailwind v4 Studio UI
+│   ├── src/api/                        # REST + EventSource SSE client & schema mappers
+│   ├── src/components/                 # Dashboard, Jobs, WorkflowGraph, Candidates, AuditLog, Modals
+│   └── src/engine/                     # 22-node SVG layout, routing simulation & unit tests
+├── src/
+│   ├── agents/
+│   │   ├── input_validator.py          # File readability, extension, size & SHA-256/text dedup
+│   │   ├── resume_parser_anonymizer.py # Structured parsing, CAND-XXX masking & isolated pii_vault
+│   │   ├── resume_screener.py          # Anonymized semantic matching + evidence extraction
+│   │   ├── background_analyzer.py      # GitHub API + HTML/portfolio/LinkedIn scraper + live callbacks
+│   │   ├── candidate_ranker.py         # Weighted semantic ranking + structured explanations
+│   │   ├── fairness_auditor.py         # Counterfactual perturbation, score consistency & bias flags
+│   │   ├── calendar_scheduling_agent.py# iCal calendar slot parsing & rank-based allocation
+│   │   └── communication_agent.py      # SMTP invitation & rejection/hold status notifications
+│   └── utils/
+│       ├── file_parser.py              # PDF, DOCX, TXT, and ZIP extraction utilities
+│       ├── jd_analyzer.py              # Semantic LLM JD parser, scoring weights & workflow reasoner
+│       ├── link_extractor.py           # Shared GitHub/LinkedIn/portfolio URL extractor
+│       └── llm_helper.py               # Native Gemini REST client with retries & .env resolution
+├── tests/
+│   └── test_hireiq_backend.py          # Automated pytest suite for agents, LangGraph & FastAPI
+├── database.py                         # SQLite schema, migrations, bcrypt auth, audit logs & queries
+├── orchestration.py                    # Two-phase LangGraph StateGraphs + SSE event pub/sub
+├── start.sh                            # Single-command launcher for FastAPI + Vite
+├── app.py                              # Legacy Streamlit UI (retained for compatibility)
+├── BACKEND_API_PLAN.md                 # REST + SSE API specification
+└── requirements.txt                    # Python dependencies
 ```
 
 ---
 
-## 3. Technology Stack & Key Dependencies
+## 3. SQLite Database Schema (`database.py`)
 
-- **Framework / UI**: Streamlit (`streamlit>=1.28.0`)
-- **Orchestration**: LangGraph (`langgraph`, `langchain`)
-- **LLM & Agents**: Native Gemini API (`gemini-3.8-flash`), GitHub API verification, `requests`
-- **Database**: SQLite3 (`recruitment.db`), `bcrypt>=4.0.0`
-- **Document Processing**: `PyPDF2`, `pdfplumber`, `python-docx`
-- **Calendar & Time**: `icalendar`, `pytz`
-- **Data & Charts**: `pandas`, `plotly`
+SQLite Database File: `recruitment.db` (overrideable via `HIREIQ_DB_PATH`).
 
----
-
-## 4. Database Schema (`database.py`)
-
-SQLite Database File: `recruitment.db`
-
-### Tables
-1. `users`
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `username`: TEXT UNIQUE NOT NULL
-   - `email`: TEXT UNIQUE NOT NULL
-   - `company_name`: TEXT
-   - `password_hash`: TEXT NOT NULL
-   - `role`: TEXT DEFAULT 'user'
-   - `created_at`: TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-
-2. `recruitment_sessions`
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `user_id`: INTEGER NOT NULL (FK -> `users.id`)
-   - `session_name`: TEXT NOT NULL
-   - `job_description`: TEXT
-   - `job_title`: TEXT
-   - `resume_count`: INTEGER DEFAULT 0
-   - `workflow_config`: TEXT (JSON)
-   - `results_json`: TEXT (JSON)
-   - `created_at`: TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-
-3. `candidates`
-   - `id`: INTEGER PRIMARY KEY AUTOINCREMENT
-   - `session_id`: INTEGER NOT NULL (FK -> `recruitment_sessions.id`)
-   - `candidate_name`: TEXT NOT NULL
-   - `email`: TEXT
-   - `phone`: TEXT
-   - `score`: REAL
-   - `rank`: INTEGER
-   - `interview_date`: TEXT
-   - `interview_time`: TEXT
-   - `status`: TEXT DEFAULT 'pending'
+1. **`users`**: `id`, `username`, `email`, `company_name`, `password_hash` (`bcrypt`), `role`, `created_at`.
+2. **`recruitment_sessions`**: `id`, `user_id`, `session_name`, `job_description`, `job_title`, `resume_count`, `workflow_config` (JSON), `results_json` (JSON), `created_at`.
+3. **`candidates`**: `id`, `session_id`, `candidate_name`, `email`, `phone`, `score`, `rank`, `interview_date`, `interview_time`, `status`, `candidate_uid`, `anonymized_profile_json`, `evidence_json`, `explanations_json`, `confidence_score`, `fairness_flags_json`, `review_status`, `recruiter_decision`, `decision_notes`, `slot_confirmed`.
+4. **`workflow_runs`**: `run_id`, `session_id`, `user_id`, `status` (`running`, `awaiting_review`, `awaiting_slot_confirmation`, `completed`, `failed`), `current_node`, `state_json`, `created_at`, `updated_at`.
+5. **`manual_review_queue`**: `id`, `run_id`, `session_id`, `candidate_uid`, `reason_flags`, `audit_summary`, `confidence_score`, `missing_evidence_json`, `resolved`, `resolved_by`, `resolution_decision`, `resolution_notes`, `created_at`, `resolved_at`.
+6. **`audit_logs`**: `id`, `run_id`, `session_id`, `candidate_uid`, `stage`, `event_type`, `actor`, `details_json`, `created_at`.
+7. **`interview_slots`**: `id`, `run_id`, `session_id`, `candidate_uid`, `candidate_name`, `interview_date`, `interview_time`, `duration_minutes`, `meeting_link`, `panel_name`, `slot_id`, `confirmation_status`, `created_at`, `updated_at`.
 
 ---
 
-## 5. LangGraph State Machine & ReAct Pipeline (`orchestration.py`)
+## 4. Two-Phase LangGraph Orchestration (`orchestration.py`)
 
-### `RecruitmentState` Schema
-```python
-class RecruitmentState(TypedDict):
-    candidates: list
-    screening_results: Dict[str, Any]
-    background_results: Dict[str, Any]
-    ranking_results: Dict[str, Any]
-    scheduled_interviews: Dict[str, Any]
-    communication_results: Dict[str, Any]
-    current_step: str
-    error: str
-    workflow_config: Dict[str, Any]
-    jd_analysis: Dict[str, Any]
-    requires_frontend_action: bool
-    frontend_action: Dict[str, Any]
-    reasoning: Dict[str, str]
-```
+### Workflow 1/2 (`phase1_graph`)
+1. **`init_orchestrator`**: Initializes `RecruitmentState` and fans out concurrently to 3 parallel branches:
+   - **`jd_analysis`**: Calls `SemanticJDAnalyzer.analyze_jd_for_pipeline()` to extract requirements, criteria, normalized `scoring_weights`, and routing flags.
+   - **`parse_and_anonymize`**: Calls `ResumeParserAnonymizerAgent.parse_and_anonymize_batch()`, isolating PII in `pii_vault` keyed by `candidate_uid` (`CAND-001`, ...) and masking identity/URLs/pronouns in `anonymized_text`.
+   - **`input_validation`**: Calls `InputValidationAgent.validate_files()` to check extensions (`.pdf`, `.docx`, `.txt`), readability, binary/content duplicates, and permitted external profile links.
+2. **`sync_join`**: Joins all 3 branches and filters parsed anonymized profiles to validated files.
+3. **`screening`**: Calls `ResumeScreeningAgent.screen_anonymized_candidates()` to compute semantic eligibility, `overall_score`, `confidence_score`, `evidence` quotes, and `missing_evidence`.
+4. **`_route_after_screening`**: Routes to `background_verification` when resumes contain permitted links, the role is technical, or `run_background=True` (unless explicitly disabled with `run_background=False`).
+5. **`background_verification`**: Calls `BackgroundVerifierLocalAgent.verify_anonymized_candidates()`, scraping GitHub (REST API + `lxml.html`), portfolio/developer URLs, and LinkedIn public metadata while streaming live SSE progress events via `publish_live_event`.
+6. **`ranking`**: Calls `CandidateRankingAgent.rank_candidates()` using JD `scoring_weights` and produces structured `explanations`.
+7. **`fairness_audit`**: Calls `FairnessAuditAgent.audit()` to run counterfactual stability checks, weighted score consistency verification, rank monotonicity, and PII leak detection.
+8. **`_route_quality_fairness_gate`**: Routes flagged/low-confidence/missing-evidence batches through **`manual_review_queue`** before pausing at **`human_review_gate`** (`status = "awaiting_review"`).
 
-### Graph Flow & Nodes
-
-```
-[Entry Point: jd_reasoner]
-        │
-        ▼
-   [screening]
-        │
-        ├── router_after_screening
-        │     ├─► "run_background" ──► [background_check] ──┐
-        │     └─► "skip_background" ────────────────────────┼─► [ranking]
-        │                                                   │
-        └───────────────────────────────────────────────────┘
-                                                              │
-                                                   router_after_ranking
-                                                      ├─► "run_scheduling" ──► [scheduling] ──► [communication] ──► END
-                                                      └─► "skip_scheduling" ──────────────────────────────────────────► END
-```
-
-1. **`jd_reasoner`**: Runs `SemanticJDAnalyzer.reason_about_workflow()` on `job_description.txt` to detect if the role is technical, requires background verification, or requires scheduling.
-2. **`screening`**: Calls `ResumeScreeningAgent.bulk_screen()`. Returns `eligible_candidates` and `ineligible_candidates`.
-3. **`_router_after_screening`**: Conditional edge. If `is_technical` or user requested background check -> routes to `background_check`; else routes to `ranking`.
-4. **`background_check`**: Calls `BackgroundVerifierLocalAgent.verify_candidates()`.
-5. **`ranking`**: Calls `CandidateRankingAgent.rank_candidates()`. Sorts by `comprehensive_score`.
-6. **`_router_after_ranking`**: Conditional edge. If scheduling is enabled -> routes to `scheduling`; else routes to `END`.
-7. **`scheduling`**: Calls `CalendarSchedulingAgent.schedule_interviews()`. Allocates earliest calendar slots to highest-ranked candidates.
-8. **`communication`**: Calls `CommunicationAgent.send_interview_confirmation()`. Dispatches emails.
+### Workflow 2/2 (`phase2_graph` & Incremental Review)
+- **Batch Mode**: `submit_recruiter_decisions(..., incremental=False)` runs `apply_recruiter_decisions` → `scheduling` → `slot_confirmation_check` (pausing at `awaiting_slot_confirmation`, with `request_new_availability` / `return_to_recruiter` loop via `submit_slot_confirmation`) → `communication` → `persist_dashboard`.
+- **Incremental Mode**: `submit_recruiter_decisions(..., incremental=True)` processes individual candidate approvals/rejections directly from the Candidates UI, supporting custom `selected_slot` and `subject`/`body` overrides while preserving pending candidates until all are decided.
 
 ---
 
-## 6. Component Detailed Specifications
+## 5. Execution & Verification
 
-### A. Chat JD Confirmation (`chat_jd_confirmation.py`)
-- Manages an interactive conversation loop (`ChatState` enum: `GREETING`, `EXTRACTING`, `CONFIRM_TITLE`, `CONFIRM_REQUIREMENTS`, `CONFIRM_QUALIFICATIONS`, `CONFIRM_EXPERIENCE`, `CONFIRM_LOCATION`, `FINAL_SUMMARY`, `COMPLETE`).
-- Allows the user to confirm or edit extracted JD metadata prior to execution.
+```bash
+# Single command startup (FastAPI backend + Vite React UI)
+./start.sh
 
-### B. Resume Screener Agent (`src/agents/resume_screener.py`)
-- Reads raw files (`.pdf`, `.docx`) via `ResumeParser`.
-- Uses `LLMHelper.screen_eligibility()` to test candidate against job requirements.
-- Returns eligibility status, reason, extracted email/phone, and profile links (GitHub, LinkedIn).
+# Backend automated tests
+.venv/bin/pytest -v tests/test_hireiq_backend.py
 
-### C. Background Verifier Local Agent (`src/agents/background_analyzer.py`)
-- Uses the public GitHub API to verify profile activity and repository metadata.
-- Extracts GitHub usernames from resumes or candidate metadata.
-- Combines GitHub signals with LinkedIn presence to compute verification scores.
-
-### D. Gemini LLM Helper (`src/utils/llm_helper.py`)
-- Provides the native Gemini REST client wrapper used by screening, JD extraction, and ranking.
-- Handles `.env` loading for `GEMINI_API_KEY`, `GEMINI_MODEL`, and `GEMINI_BASE_URL`.
-- Converts chat-style prompts into Gemini `generateContent` requests and normalizes JSON responses.
-
-### E. Candidate Ranker Agent (`src/agents/candidate_ranker.py`)
-- Computes four weighted sub-scores:
-  1. `resume_score`: Base candidate eligibility score.
-  2. `verification_score`: GitHub / web audit score.
-  3. `skills_semantic`: LLM semantic skill match against JD requirements.
-  4. `experience_semantic`: LLM experience fit against JD expectations.
-- Calculates `comprehensive_score` and sorts candidates descending to compute numerical `rank` (1 = Top Candidate).
-
-### F. Calendar Scheduling Agent (`src/agents/calendar_scheduling_agent.py`)
-- Fetches and parses iCal URLs (`.ics`).
-- Respects recruiter configuration: working hours (e.g., 09:00 - 18:00), working days (Mon-Fri), timezone (e.g. `Asia/Kolkata`), interview duration (60 min), and buffer time (15 min).
-- Priority Scheduling Algorithm: Candidate with Rank 1 gets the earliest available open slot on the recruiter's calendar.
-
-### G. Communication Agent (`src/agents/communication_agent.py`)
-- Connects via standard Python `smtplib` using SSL/TLS.
-- Renders template variables (`{candidate_name}`, `{job_title}`, `{interview_date}`, `{interview_time}`, `{meeting_link}`).
-- Supports sending both real emails and simulated dry-run tests.
-
----
-
-## 7. Configuration Files Reference
-
-### `config/calendar_config.json`
-```json
-{
-  "timezone": "Asia/Kolkata",
-  "interview_duration_minutes": 60,
-  "buffer_minutes": 15,
-  "work_hours_start": "09:00",
-  "work_hours_end": "18:00",
-  "work_days": [0, 1, 2, 3, 4]
-}
+# Frontend TypeScript check, build & workflow engine tests
+cd frontend && npm run lint && npm run build && npx tsx --test src/engine/workflowEngine.test.ts
 ```
-
-### `config/smtp_config.json`
-```json
-{
-  "sender_email": "recruitment@yourcompany.com",
-  "sender_name": "HireIQ System",
-  "smtp_server": "smtp.gmail.com",
-  "smtp_port": 587,
-  "use_tls": true,
-  "test_mode": false
-}
-```
-
----
-
-## 8. Execution Instructions
-
-1. **Environment Setup**:
-   Ensure `.env` contains:
-   ```env
-   GEMINI_API_KEY=your_gemini_api_key
-   GEMINI_MODEL=gemini-3.8-flash
-   ```
-2. **Install Dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. **Launch Web Application**:
-   ```bash
-   streamlit run app.py
-   ```

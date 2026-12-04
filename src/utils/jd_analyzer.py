@@ -18,13 +18,12 @@ class SemanticJDAnalyzer:
     
     def __init__(self):
         self.api_key = get_gemini_api_key()
-        if not self.api_key:
-            raise ValueError(
-                "GEMINI_API_KEY not found. Please create a .env file with: "
-                "GEMINI_API_KEY=your_key_here"
-            )
         self.model = get_gemini_model("gemini-3.8-flash")
-        self.client = get_gemini_client()
+        if not self.api_key:
+            print("⚠️ GEMINI_API_KEY not found; SemanticJDAnalyzer running in heuristic fallback mode.")
+            self.client = None
+        else:
+            self.client = get_gemini_client()
 
     # ================================================================
     # EXTRACTION FUNCTIONS (for chat confirmation)
@@ -39,7 +38,7 @@ class SemanticJDAnalyzer:
         print("📋 EXTRACTING JD DETAILS FOR CONFIRMATION")
         print("="*60)
         
-        if not jd_text or len(jd_text.strip()) < 10:
+        if not jd_text or len(jd_text.strip()) < 10 or not self.client:
             return self._get_default_extraction()
         
         try:
@@ -177,6 +176,8 @@ class SemanticJDAnalyzer:
         This is called DURING the recruitment process.
         """
         try:
+            if not self.client:
+                raise RuntimeError("Gemini client unavailable")
             is_just_ranking = user_preferences.get('is_just_ranking', False)
             needs_scheduling = user_preferences.get('needs_scheduling', True)
             
@@ -237,6 +238,77 @@ class SemanticJDAnalyzer:
             "needs_background_verification": False,
             "semantic_reasoning": "Fallback reasoning based on defaults.",
             "job_title": "Position"
+        }
+
+    def analyze_jd_for_pipeline(self, job_description: str, user_preferences: Optional[Dict] = None) -> Dict:
+        """
+        1. JD Analysis Agent (Workflow 1/2 - Parallel Preparation Track)
+        Extracts requirements, skills, evaluation criteria, scoring weights, and routing signals.
+        """
+        prefs = user_preferences or {}
+        extracted = self.extract_jd_details(job_description) if self.api_key else self._get_default_extraction()
+        workflow_flags = self.reason_about_workflow(job_description, prefs)
+
+        # Heuristic fallback enrichment when LLM extraction returns empty fields
+        requirements = extracted.get("requirements", []) or []
+        if not requirements and job_description:
+            for line in job_description.splitlines():
+                stripped = line.strip(" -*\t")
+                if 4 <= len(stripped) <= 120 and any(
+                    k in stripped.lower()
+                    for k in ("python", "sql", "react", "api", "docker", "aws", "ml", "experience", "degree", "git", "communication")
+                ):
+                    requirements.append(stripped)
+            requirements = requirements[:8]
+
+        job_title = workflow_flags.get("job_title") or extracted.get("job_title") or "Position"
+        if job_title == "Position" and job_description:
+            first_line = next((l.strip() for l in job_description.splitlines() if l.strip()), "Position")
+            if len(first_line) <= 80:
+                job_title = re.sub(r"(?i)^(job\s*title|role|position)\s*:\s*", "", first_line).strip() or "Position"
+
+        is_technical = bool(workflow_flags.get("is_technical", False))
+        if not is_technical and job_description:
+            tech_keywords = ("python", "java", "react", "fastapi", "sql", "github", "docker", "kubernetes", "software", "developer", "engineer", "ml", "ai")
+            if sum(1 for kw in tech_keywords if kw in job_description.lower()) >= 2:
+                is_technical = True
+
+        needs_bg = bool(workflow_flags.get("needs_background_verification", False))
+        if prefs.get("run_background") is True:
+            needs_bg = True
+        elif prefs.get("run_background") is False:
+            needs_bg = False
+
+        # Dynamic scoring weights normalized to sum to 1.0
+        raw_weights = prefs.get("scoring_weights") or (
+            {"resume": 0.25, "skills": 0.30, "experience": 0.20, "verification": 0.25}
+            if (is_technical or needs_bg)
+            else {"resume": 0.35, "skills": 0.35, "experience": 0.30, "verification": 0.0}
+        )
+        total_w = sum(float(v) for v in raw_weights.values()) or 1.0
+        scoring_weights = {k: round(float(v) / total_w, 4) for k, v in raw_weights.items()}
+
+        evaluation_criteria = [
+            {"name": "Required Skills Alignment", "weight": scoring_weights.get("skills", 0.30)},
+            {"name": "Relevant Experience Fit", "weight": scoring_weights.get("experience", 0.20)},
+            {"name": "Resume & Qualifications Quality", "weight": scoring_weights.get("resume", 0.25)},
+            {"name": "Background & Claim Verification", "weight": scoring_weights.get("verification", 0.25)},
+        ]
+
+        return {
+            "job_title": job_title,
+            "requirements": requirements,
+            "qualifications": extracted.get("qualifications", []),
+            "experience": extracted.get("experience", "Not specified"),
+            "work_location": extracted.get("work_location", "Not specified"),
+            "key_responsibilities": extracted.get("key_responsibilities", []),
+            "evaluation_criteria": evaluation_criteria,
+            "scoring_weights": scoring_weights,
+            "is_technical": is_technical,
+            "has_interview": bool(workflow_flags.get("has_interview", True)),
+            "just_ranking": bool(workflow_flags.get("just_ranking", False)),
+            "needs_background_verification": needs_bg,
+            "semantic_reasoning": workflow_flags.get("semantic_reasoning", ""),
         }
     
     def _build_jd_context(self, confirmed_data: Dict) -> str:

@@ -4,6 +4,7 @@ import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Dict, List, Optional
+from datetime import datetime
 import os
 import asyncio
 
@@ -29,7 +30,7 @@ class CommunicationAgent:
         print(f"   📮 SMTP: {self.smtp_server}:{self.smtp_port}")
     
     def _load_smtp_config(self) -> Dict:
-        """Load SMTP configuration from file"""
+        """Load SMTP configuration from file and override with environment variables if provided."""
         config_path = "config/smtp_config.json"
         default_config = {
             "sender_email": "noreply@yourcompany.com",
@@ -37,21 +38,38 @@ class CommunicationAgent:
             "smtp_server": "smtp.gmail.com",
             "smtp_port": 587,
             "use_tls": True,
-            "test_mode": False  # Set to True for testing (won't send real emails)
+            "test_mode": False
         }
         
+        merged = dict(default_config)
         try:
             if os.path.exists(config_path):
                 with open(config_path, "r") as f:
                     config = json.load(f)
                 print(f"   📋 Loaded SMTP config from {config_path}")
-                return {**default_config, **config}
+                merged = {**default_config, **config}
             else:
                 print(f"   ⚠️ SMTP config not found, using defaults")
-                return default_config
         except Exception as e:
             print(f"   ❌ Error loading SMTP config: {e}")
-            return default_config
+
+        if os.getenv("SMTP_SERVER"):
+            merged["smtp_server"] = os.getenv("SMTP_SERVER")
+        if os.getenv("SMTP_PORT"):
+            merged["smtp_port"] = int(os.getenv("SMTP_PORT"))
+        if os.getenv("SMTP_USERNAME"):
+            merged["smtp_username"] = os.getenv("SMTP_USERNAME")
+        if os.getenv("SMTP_PASSWORD"):
+            merged["smtp_password"] = os.getenv("SMTP_PASSWORD")
+        if os.getenv("SMTP_SENDER_EMAIL"):
+            merged["sender_email"] = os.getenv("SMTP_SENDER_EMAIL")
+        if os.getenv("SMTP_SENDER_NAME"):
+            merged["sender_name"] = os.getenv("SMTP_SENDER_NAME")
+        if os.getenv("SMTP_USE_TLS") is not None:
+            merged["use_tls"] = os.getenv("SMTP_USE_TLS", "true").lower() in ("1", "true", "yes")
+        if os.getenv("SMTP_TEST_MODE") is not None:
+            merged["test_mode"] = os.getenv("SMTP_TEST_MODE", "false").lower() in ("1", "true", "yes")
+        return merged
     
     def _load_email_templates(self) -> Dict:
         """Load email templates"""
@@ -72,6 +90,14 @@ class CommunicationAgent:
             "online": {
                 "subject": "Interview Confirmed: {job_title} at {company_name}",
                 "body": "Dear {candidate_name},\n\nYour online interview has been scheduled.\n\n**Interview Details:**\n- Position: {job_title}\n- Date: {interview_date}\n- Time: {interview_time}\n- Duration: {duration_minutes} minutes\n- Join Link: {meeting_link}\n- Interview Panel: {panel_members}\n\n**To Join:**\n1. Click link at scheduled time: {meeting_link}\n2. Test audio/video beforehand\n3. Join 5 minutes early\n\n**Preparation:**\n1. Review job description\n2. Have resume ready\n3. Stable internet connection\n\n**Reschedule:** Contact us 24 hours before.\n\nBest regards,\n{company_name} Hiring Team\n\n---\nAutomated message - Do not reply"
+            },
+            "rejected": {
+                "subject": "Application Update: {job_title} at {company_name}",
+                "body": "Dear {candidate_name},\n\nThank you for applying for {job_title} at {company_name}. At this time, we are not moving forward with your application.\n\nBest regards,\n{company_name} Hiring Team"
+            },
+            "hold": {
+                "subject": "Application Status Update: {job_title} at {company_name}",
+                "body": "Dear {candidate_name},\n\nYour application for {job_title} at {company_name} is currently on hold pending further review.\n\nBest regards,\n{company_name} Hiring Team"
             }
         }
     
@@ -138,7 +164,7 @@ class CommunicationAgent:
                 continue
             
             try:
-                # Prepare email content
+                # Prepare email content (honor explicit custom overrides if provided)
                 email_content = self._prepare_email_content(
                     template=template,
                     interview=interview,
@@ -148,6 +174,10 @@ class CommunicationAgent:
                     panel_members=panel_members,
                     job_title=job_title
                 )
+                if interview.get("custom_subject"):
+                    email_content["subject"] = interview["custom_subject"]
+                if interview.get("custom_body"):
+                    email_content["body"] = interview["custom_body"]
                 
                 # Send or simulate email
                 if test_mode:
@@ -168,8 +198,13 @@ class CommunicationAgent:
                     results["emails_sent"] += 1
                     results["sent_emails"].append({
                         "candidate": candidate_name,
+                        "candidate_uid": interview.get("candidate_uid", ""),
                         "email": candidate_email,
+                        "decision": "approved",
                         "subject": email_content['subject'],
+                        "body": email_content['body'],
+                        "scheduled_slot": f"{interview.get('interview_date', '')} {interview.get('interview_time', '')}".strip(),
+                        "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         "status": email_status
                     })
                     status_icon = "📝" if email_status == "test_mode" else "✅"
@@ -198,6 +233,80 @@ class CommunicationAgent:
             results["status"] = "failed"
         
         print(f"   📊 Results: {results['emails_sent']} sent, {len(results['failed_emails'])} failed")
+        return results
+
+    async def send_status_notifications(
+        self,
+        status_candidates: List[Dict],
+        company_name: str = "Our Company",
+        job_title: str = "Position",
+    ) -> Dict:
+        """
+        6. Communication Agent - Status notifications for REJECT / HOLD decisions.
+        """
+        defaults = self._get_default_templates()
+        test_mode = self.smtp_config.get("test_mode", True)
+
+        results = {
+            "status": "started",
+            "total_candidates": len(status_candidates),
+            "emails_sent": 0,
+            "sent_emails": [],
+            "failed_emails": [],
+        }
+
+        for candidate in status_candidates:
+            decision = (candidate.get("decision") or "").upper()
+            template_key = "rejected" if decision == "REJECT" else "hold"
+            template = self.templates.get(template_key) or defaults[template_key]
+
+            name = candidate.get("candidate_name", "Candidate")
+            email = (candidate.get("candidate_email") or "").strip()
+            if not email:
+                results["failed_emails"].append({
+                    "candidate": name,
+                    "candidate_uid": candidate.get("candidate_uid"),
+                    "decision": decision,
+                    "reason": "No email address",
+                })
+                continue
+
+            subject = candidate.get("custom_subject") or template["subject"].format(job_title=job_title, company_name=company_name)
+            body = candidate.get("custom_body") or template["body"].format(candidate_name=name, job_title=job_title, company_name=company_name)
+
+            if test_mode:
+                email_status = "test_mode"
+            else:
+                email_status = await self._send_real_email(to_email=email, subject=subject, body=body)
+
+            if email_status in ("sent", "test_mode"):
+                results["emails_sent"] += 1
+                results["sent_emails"].append({
+                    "candidate": name,
+                    "candidate_uid": candidate.get("candidate_uid"),
+                    "email": email,
+                    "decision": decision,
+                    "subject": subject,
+                    "body": body,
+                    "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "status": email_status,
+                })
+            else:
+                results["failed_emails"].append({
+                    "candidate": name,
+                    "candidate_uid": candidate.get("candidate_uid"),
+                    "decision": decision,
+                    "reason": email_status,
+                })
+
+        if results["total_candidates"] == 0:
+            results["status"] = "skipped"
+        elif results["failed_emails"] and results["emails_sent"]:
+            results["status"] = "partial_success"
+        elif results["emails_sent"] == results["total_candidates"]:
+            results["status"] = "success"
+        else:
+            results["status"] = "failed"
         return results
     
     def _prepare_email_content(self, 

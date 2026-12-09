@@ -1,4 +1,9 @@
+import email
+from email.header import decode_header
+from email.utils import parseaddr
+import imaplib
 import json
+import re
 import smtplib
 import ssl
 from email.mime.text import MIMEText
@@ -69,8 +74,51 @@ class CommunicationAgent:
             merged["use_tls"] = os.getenv("SMTP_USE_TLS", "true").lower() in ("1", "true", "yes")
         if os.getenv("SMTP_TEST_MODE") is not None:
             merged["test_mode"] = os.getenv("SMTP_TEST_MODE", "false").lower() in ("1", "true", "yes")
+        if os.getenv("IMAP_SERVER"):
+            merged["imap_server"] = os.getenv("IMAP_SERVER")
+        if os.getenv("IMAP_PORT"):
+            merged["imap_port"] = int(os.getenv("IMAP_PORT"))
+        if os.getenv("IMAP_USERNAME"):
+            merged["imap_username"] = os.getenv("IMAP_USERNAME")
+        if os.getenv("IMAP_PASSWORD"):
+            merged["imap_password"] = os.getenv("IMAP_PASSWORD")
+
+        if not merged.get("imap_server") and merged.get("smtp_server"):
+            smtp_srv = str(merged["smtp_server"])
+            merged["imap_server"] = smtp_srv.replace("smtp.", "imap.", 1) if smtp_srv.startswith("smtp.") else smtp_srv
+        merged.setdefault("imap_port", 993)
         return merged
     
+    def reload_config(self) -> Dict:
+        """Reload SMTP configuration from disk/environment."""
+        self.smtp_config = self._load_smtp_config()
+        self.sender_email = self.smtp_config.get("sender_email", "noreply@recruitmentsystem.com")
+        self.sender_name = self.smtp_config.get("sender_name", "AI Recruitment System")
+        self.smtp_server = self.smtp_config.get("smtp_server", "smtp.gmail.com")
+        self.smtp_port = int(self.smtp_config.get("smtp_port", 587))
+        self.use_tls = bool(self.smtp_config.get("use_tls", True))
+        return self.smtp_config
+
+    def _write_outbox_eml(self, to_email: str, subject: str, body: str, status_tag: str) -> Optional[str]:
+        """Persist a real RFC-2822 .eml message in output/outbox for auditability."""
+        try:
+            outbox_dir = os.path.join("output", "outbox")
+            os.makedirs(outbox_dir, exist_ok=True)
+            msg = MIMEMultipart("alternative")
+            msg["From"] = f"{self.sender_name} <{self.sender_email}>"
+            msg["To"] = to_email
+            msg["Subject"] = subject
+            msg["X-HireIQ-Delivery-Mode"] = status_tag
+            msg.attach(MIMEText(body, "plain"))
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            safe_to = "".join(ch if ch.isalnum() else "_" for ch in to_email.split("@")[0])[:24] or "candidate"
+            eml_path = os.path.join(outbox_dir, f"{stamp}_{safe_to}.eml")
+            with open(eml_path, "w", encoding="utf-8") as f:
+                f.write(msg.as_string())
+            return eml_path
+        except Exception:
+            return None
+
     def _load_email_templates(self) -> Dict:
         """Load email templates"""
         try:
@@ -216,6 +264,12 @@ class CommunicationAgent:
                         )
 
                 if email_status in ["sent", "test_mode"]:
+                    eml_path = self._write_outbox_eml(
+                        candidate_email,
+                        email_content["subject"],
+                        email_content["body"],
+                        email_status,
+                    )
                     status_icon = "📝" if email_status == "test_mode" else "✅"
                     print(f"   {status_icon} {candidate_name}")
                     return True, {
@@ -228,6 +282,7 @@ class CommunicationAgent:
                         "scheduled_slot": f"{interview.get('interview_date', '')} {interview.get('interview_time', '')}".strip(),
                         "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         "status": email_status,
+                        "eml_path": eml_path,
                     }
 
                 print(f"   ❌ {candidate_name}: {email_status}")
@@ -260,7 +315,7 @@ class CommunicationAgent:
         6. Communication Agent - Concurrent status notifications for REJECT / HOLD decisions.
         """
         defaults = self._get_default_templates()
-        test_mode = self.smtp_config.get("test_mode", True)
+        test_mode = self.smtp_config.get("test_mode", False)
 
         results = {
             "status": "started",
@@ -317,6 +372,7 @@ class CommunicationAgent:
                     email_status = await self._send_real_email(to_email=email, subject=subject, body=body)
 
             if email_status in ("sent", "test_mode"):
+                eml_path = self._write_outbox_eml(email, subject, body, email_status)
                 return True, {
                     "candidate": name,
                     "candidate_uid": candidate.get("candidate_uid"),
@@ -326,6 +382,7 @@ class CommunicationAgent:
                     "body": body,
                     "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "status": email_status,
+                    "eml_path": eml_path,
                 }
 
             return False, {
@@ -391,44 +448,44 @@ class CommunicationAgent:
         }
     
     async def _send_real_email(self, to_email: str, subject: str, body: str) -> str:
-        """Send REAL email using SMTP"""
+        """Send REAL email using SMTP (STARTTLS or SSL)."""
         try:
-            # Create message
-
-            await asyncio.sleep(1)
-            
             msg = MIMEMultipart('alternative')
             msg['From'] = f"{self.sender_name} <{self.sender_email}>"
             msg['To'] = to_email
             msg['Subject'] = subject
-            msg['Reply-To'] = "noreply@example.com"  # No replies
-            
-            # Create plain text version
+            msg['Reply-To'] = self.sender_email
+
             text_part = MIMEText(body, 'plain')
             msg.attach(text_part)
-            
-            # Check SMTP credentials
+
             smtp_username = self.smtp_config.get("smtp_username")
             smtp_password = self.smtp_config.get("smtp_password")
-            
+
             if not smtp_username or not smtp_password:
                 return "SMTP credentials not configured"
-            
+
             # Offload blocking SMTP I/O to worker thread so concurrent dispatches don't stall the event loop
             def _smtp_send() -> None:
                 context = ssl.create_default_context()
-                with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
-                    server.ehlo()
-                    if self.use_tls:
-                        server.starttls(context=context)
+                port = int(self.smtp_port)
+                if port == 465:
+                    with smtplib.SMTP_SSL(self.smtp_server, port, context=context, timeout=15) as server:
+                        server.login(smtp_username, smtp_password)
+                        server.send_message(msg)
+                else:
+                    with smtplib.SMTP(self.smtp_server, port, timeout=15) as server:
                         server.ehlo()
-                    server.login(smtp_username, smtp_password)
-                    server.send_message(msg)
+                        if self.use_tls:
+                            server.starttls(context=context)
+                            server.ehlo()
+                        server.login(smtp_username, smtp_password)
+                        server.send_message(msg)
 
             await asyncio.to_thread(_smtp_send)
-            
+
             return "sent"
-            
+
         except smtplib.SMTPAuthenticationError:
             return "SMTP authentication failed - check username/password"
         except smtplib.SMTPException as e:
@@ -456,6 +513,152 @@ class CommunicationAgent:
             panel_members="Test Interviewer",
             job_title="Test Position"
         )
+
+    @staticmethod
+    def parse_candidate_reply(
+        subject: str,
+        body: str,
+        llm_helper: Optional[object] = None,
+    ) -> Dict:
+        """
+        Parse an inbound candidate email reply to classify intent ('confirm' | 'reschedule' | 'decline')
+        and extract any requested alternate date/time.
+        """
+        if llm_helper is not None and hasattr(llm_helper, "classify_candidate_reply"):
+            try:
+                llm_res = llm_helper.classify_candidate_reply(subject, body)  # type: ignore[attr-defined]
+                if isinstance(llm_res, dict) and llm_res.get("intent") in ("confirm", "reschedule", "decline"):
+                    return {
+                        "intent": llm_res["intent"],
+                        "proposed_date": llm_res.get("proposed_date"),
+                        "proposed_time": llm_res.get("proposed_time"),
+                        "summary": llm_res.get("summary") or f"Candidate reply classified as {llm_res['intent']}.",
+                        "parser": "llm",
+                    }
+            except Exception:
+                pass
+
+        combined = f"{subject}\n{body}".lower()
+        reschedule_markers = (
+            "reschedule", "another time", "different time", "different slot", "alternate",
+            "not available", "unavailable", "conflict", "cannot make", "can't make",
+            "move the interview", "later date", "next week", "instead", "prefer",
+        )
+        decline_markers = (
+            "withdraw", "not interested", "accepted another", "decline the interview",
+            "no longer looking", "pass on this", "cannot proceed",
+        )
+        confirm_markers = (
+            "confirm", "confirmed", "works for me", "looks good", "see you", "i will attend",
+            "count me in", "accept", "available at that time", "that slot works", "sounds good",
+        )
+
+        date_match = re.search(
+            r"\b(\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?|tomorrow|monday|tuesday|wednesday|thursday|friday)\b",
+            combined,
+            re.IGNORECASE,
+        )
+        time_match = re.search(
+            r"\b((?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b",
+            combined,
+            re.IGNORECASE,
+        )
+        proposed_date = date_match.group(1) if date_match else None
+        proposed_time = time_match.group(1).upper() if time_match else None
+
+        if any(m in combined for m in decline_markers):
+            intent = "decline"
+        elif any(m in combined for m in reschedule_markers) or (proposed_date and "confirm" not in combined):
+            intent = "reschedule"
+        elif any(m in combined for m in confirm_markers):
+            intent = "confirm"
+        else:
+            intent = "reschedule" if (proposed_date or proposed_time) else "confirm"
+
+        return {
+            "intent": intent,
+            "proposed_date": proposed_date,
+            "proposed_time": proposed_time,
+            "summary": f"Detected '{intent}' intent from candidate email"
+            + (f" (requested {proposed_date or ''} {proposed_time or ''})".rstrip() if (proposed_date or proposed_time) else "."),
+            "parser": "deterministic",
+        }
+
+    @staticmethod
+    def _decode_mime_header(raw_val: Optional[str]) -> str:
+        if not raw_val:
+            return ""
+        parts = decode_header(raw_val)
+        out = []
+        for chunk, enc in parts:
+            if isinstance(chunk, bytes):
+                out.append(chunk.decode(enc or "utf-8", errors="replace"))
+            else:
+                out.append(str(chunk))
+        return "".join(out)
+
+    @staticmethod
+    def _extract_email_body(msg: email.message.Message) -> str:
+        if msg.is_multipart():
+            for part in msg.walk():
+                ctype = part.get_content_type()
+                if ctype == "text/plain" and "attachment" not in str(part.get("Content-Disposition", "")).lower():
+                    payload = part.get_payload(decode=True)
+                    if payload is not None:
+                        return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        else:
+            payload = msg.get_payload(decode=True)
+            if payload is not None:
+                return payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+        return ""
+
+    async def poll_imap_replies(self, expected_emails: Optional[List[str]] = None, limit: int = 25) -> Dict:
+        """Poll configured IMAP inbox for unseen candidate replies."""
+        imap_server = self.smtp_config.get("imap_server")
+        imap_port = int(self.smtp_config.get("imap_port", 993))
+        username = self.smtp_config.get("imap_username") or self.smtp_config.get("smtp_username")
+        password = self.smtp_config.get("imap_password") or self.smtp_config.get("smtp_password")
+
+        if not imap_server or not username or not password:
+            return {
+                "configured": False,
+                "replies": [],
+                "reason": "IMAP credentials not configured",
+            }
+
+        expected_set = {e.strip().lower() for e in (expected_emails or []) if e and e.strip()}
+
+        def _fetch_sync() -> List[Dict]:
+            collected: List[Dict] = []
+            with imaplib.IMAP4_SSL(imap_server, imap_port) as mail:
+                mail.login(username, password)
+                mail.select("INBOX")
+                status, data = mail.search(None, "UNSEEN")
+                if status != "OK" or not data or not data[0]:
+                    return collected
+                msg_ids = data[0].split()[-limit:]
+                for msg_id in msg_ids:
+                    res_status, msg_data = mail.fetch(msg_id, "(RFC822)")
+                    if res_status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                        continue
+                    msg = email.message_from_bytes(msg_data[0][1])
+                    sender = parseaddr(msg.get("From", ""))[1].strip().lower()
+                    if expected_set and sender not in expected_set:
+                        continue
+                    subject = self._decode_mime_header(msg.get("Subject", ""))
+                    body = self._extract_email_body(msg)
+                    collected.append({
+                        "sender_email": sender,
+                        "subject": subject,
+                        "body": body,
+                    })
+            return collected
+
+        try:
+            replies = await asyncio.to_thread(_fetch_sync)
+            return {"configured": True, "replies": replies}
+        except Exception as e:
+            return {"configured": True, "replies": [], "error": str(e)}
 
 # Test function
 async def main():

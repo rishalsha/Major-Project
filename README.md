@@ -1,8 +1,8 @@
 # HireIQ — Autonomous Multi-Agent Recruitment Platform
 
-**HireIQ** is an end-to-end, fairness-audited AI recruitment platform built with **LangGraph**, **FastAPI**, **Google Gemini**, **SQLite**, and a **React + TypeScript + Vite** studio UI.
+**HireIQ** is an end-to-end, fairness-audited AI recruitment platform built with **LangGraph**, **FastAPI**, **Google Gemini / Local Ollama**, **SQLite**, and a **React + TypeScript + Vite** studio UI.
 
-It implements a two-phase stateful orchestration pipeline with parallel preparation, identity anonymization, live web scraping verification, counterfactual fairness auditing, and Human-in-the-Loop (HITL) recruiter review.
+It implements a two-phase stateful orchestration pipeline with parallel preparation, identity anonymization, per-resume conditional split routing, live web scraping verification, counterfactual fairness auditing, Human-in-the-Loop (HITL) review modals, and interview/reply scheduling.
 
 ---
 
@@ -36,24 +36,25 @@ flowchart LR
 ```
 
 ### Key Capabilities
-- **Parallel Preparation & Evaluation**: Runs JD analysis, resume parsing + PII anonymization (`CAND-XXX` masking with isolated `pii_vault`), and file validation/deduplication concurrently into `SYNC / JOIN`, then fans out concurrently into per-candidate **Resume Screening** (`screen_anonymized_candidates_async`) ∥ per-source/per-candidate **Background Verification** before joining at concurrent **Candidate Ranking** (`rank_candidates_async`).
+- **Parallel Preparation & Per-Resume Split Multi-Agent Routing**: Runs JD analysis, resume parsing + PII anonymization (`CAND-XXX` masking with isolated `pii_vault`), and file validation/deduplication concurrently into `SYNC / JOIN`, then evaluates resumes per candidate across concurrent **Resume Screening** (`screen_anonymized_candidates_async`) ∥ per-resume **Background Verification** (`YES` for resumes with permitted external links, `NO` bypass straight to ranking for resumes without links).
+- **Live Edge Count Labels & Simultaneous Dual-Branch Canvas**: Streams intra-node SSE events (`candidate_screened`, `candidate_verification_completed`, `candidate_ranked`, `scraping_source_*`) so every edge renders exact `k/n` resume counts (`YES · k/n`, `NO · m/n`, `FLAG · k/n`, `PASS · m/n`) and highlights both branches simultaneously whenever a batch splits across a decision diamond (`Verification needed?`, `Quality / Fairness Gate`, `Recruiter Decision`, `Slot Confirmed?`).
+- **Dual LLM Backend (Gemini Cloud or Local Ollama)**: Supports Google Gemini (`GEMINI_API_KEY`) as well as zero-cost local inference via Ollama (`LLM_PROVIDER=ollama`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, e.g. `qwen2.5:7b`) in `src/utils/llm_helper.py`, with automatic deterministic fallback when LLMs are disabled.
+- **Interactive Review, Node Inspection & Slot Modals**:
+  - **Node Inspection (`NodeDetailsModal`)**: Click any workflow node on the graph to view stage telemetry, filtered audit logs, and direct jump actions into pending Manual Review, Human Review, or Slot Confirmation queues.
+  - **Auto-Popup Manual & Human Review (`BatchDecisionModal` & `/manual-review-decision`)**: Resolves fairness-flagged items first (`manual_review_queue` → promote or reject) and shortlists multiple applicants (`✓` / `✗` + **Proceed**) for Phase 2 scheduling and emails.
+  - **Interview Scheduling & Reply Loop (`SlotConfirmationModal` & Settings)**: Integrates iCal + Google Calendar + SMTP settings (`/api/settings/smtp`, `/api/settings/calendar`), confirms or reschedules proposed interview slots, and processes candidate replies via IMAP polling (`/poll-replies`) or simulated inbound replies (`/inbound-reply`).
 - **AI Job Description File Extraction & Universal Text Support**: Upload `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.yaml`, `.html`, `.rtf`, or `.zip` files for resumes or upload JDs via `POST /api/jd/parse-file` to auto-fill Title, Department, Location, and Description.
-- **Evidence-Backed Semantic Screening**: Evaluates anonymized resumes against JD criteria with supporting resume quotes, confidence scores, and missing-evidence detection.
-- **Live Background Verification & Scraping**: Concurrently scrapes linked **GitHub** profiles (REST API + HTML fallback), **Portfolio/Developer websites** (`lxml.html`), and **LinkedIn** URLs, streaming real-time SSE node and edge propagation events (`applyLiveWorkflowEvent`).
-- **Fairness Audit, Auto-Popup Review & Quality Gate**: Checks counterfactual perturbation stability, weighted scoring consistency, rank monotonicity, and PII leak prevention, opening a Manual / Human Recruiter Review popup automatically (and on node click) when review is required.
-- **Batch Multi-Candidate Shortlisting & Concurrent Communication**: Select multiple candidates with `✓` / `✗` (unticked pending candidates default to rejected), click **Proceed** to trigger parallel iCal interview scheduling and concurrent invite + rejection email dispatch (`CommunicationAgent`), and inspect results in SQLite & Dashboard.
-- **Mandatory Authentication Gate**: Blocks workspace access until signed in (`AuthModal required`), backed by `bcrypt` passwords and HMAC-signed Bearer tokens.
-- **Full Auditability in SQLite**: Persists workflow runs, candidates, evidence, explanations, fairness flags, manual review queue resolutions, interview slots, and immutable `audit_logs`.
+- **Mandatory Authentication Gate & Full SQLite Auditability**: Blocks workspace access until signed in (`bcrypt` passwords + HMAC-signed Bearer tokens) and persists workflow runs, candidates, evidence, explanations, fairness flags, manual review queue resolutions, interview slots, and immutable `audit_logs`.
 
 ---
 
 ## Tech Stack
 
 - **Backend & Orchestration**: Python 3.14, FastAPI, Uvicorn, LangGraph, Pydantic
-- **LLM & Scraping**: Google Gemini (`gemini-2.5-flash` via native REST helper), `requests`, `lxml`
+- **LLM & Scraping**: Google Gemini (`gemini-2.5-flash`) or Local Ollama (`qwen2.5:7b`) via native REST helper, `requests`, `lxml`
 - **Database & Auth**: SQLite3 (`recruitment.db`), `bcrypt`, HMAC-signed Bearer tokens
-- **Document & Calendar Parsing**: `pdfplumber`, `PyPDF2`, `python-docx`, `icalendar`, `pytz`
-- **Frontend Studio**: React 19, TypeScript, Vite 8, Tailwind CSS v4, `lucide-react`
+- **Document, Email & Calendar**: `pdfplumber`, `PyPDF2`, `python-docx`, `icalendar`, `pytz`, SMTP/IMAP
+- **Frontend Studio**: React 19, TypeScript, Vite 8 (`import.meta.dirname` native config safe), Tailwind CSS v4, `lucide-react`
 
 ---
 
@@ -71,7 +72,7 @@ HireIQ/
 ├── frontend/
 │   ├── src/
 │   │   ├── api/                     # Typed REST/SSE client & backend-to-UI mappers
-│   │   ├── components/              # Dashboard, Jobs, WorkflowGraph, Candidates, Audit, Modals, BatchDecisionModal
+│   │   ├── components/              # Dashboard, Jobs, WorkflowGraph, Candidates, Audit, Modals (Batch/NodeDetails/SlotConfirmation)
 │   │   ├── engine/                  # SVG workflow graph layout, live SSE propagation & unit tests
 │   │   └── types/                   # TypeScript domain contracts
 │   ├── package.json
@@ -112,6 +113,12 @@ HireIQ/
 ### 2. Environment Configuration
 Create `HireIQ/.env`:
 ```env
+# Choose provider: "gemini" (cloud) or "ollama" (local)
+LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen2.5:7b
+
+# Or configure Google Gemini when using LLM_PROVIDER=gemini
 GEMINI_API_KEY=your_gemini_api_key
 GEMINI_MODEL=gemini-2.5-flash
 
@@ -159,10 +166,10 @@ Two ready-to-run batches (each containing a JD, 10 resumes spanning Strong → G
 ## Running Tests & Checks
 
 ```bash
-# Backend pytest suite (13 tests covering agents, concurrency, JD parsing & batch review)
+# Backend pytest suite (18 tests covering agents, split routing, concurrency, JD parsing & review/slot APIs)
 .venv/bin/pytest -v tests/test_hireiq_backend.py
 
-# Frontend TypeScript check, production build & workflow engine tests (6 tests)
+# Frontend TypeScript check, production build & workflow engine tests (7 tests)
 cd frontend
 npm run lint
 npm run build

@@ -1,9 +1,14 @@
+import asyncio
+import base64
 import json
 import os
 import re
+import time
+import uuid
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from icalendar import Calendar
+import requests
 import urllib.request
 import urllib.parse
 import pytz
@@ -96,16 +101,25 @@ class CalendarSchedulingAgent:
         print(f"   📋 {len(ranked_candidates)} candidates to schedule (Rank order: {[c.get('rank') for c in ranked_candidates]})")
         
         # Get available slots
+        allow_fallback = bool(self.calendar_config.get("allow_fallback_slots", True))
         if not self.calendar_url:
-            print("   ⚠️  No calendar URL - using fallback slots")
-            available_slots = self._generate_fallback_slots()
+            if allow_fallback:
+                print("   ⚠️  No calendar URL - using fallback slots")
+                available_slots = self._generate_fallback_slots()
+            else:
+                print("   ⚠️  No calendar URL and allow_fallback_slots=False")
+                available_slots = []
         else:
             print(f"   🔗 Using iCal URL")
             available_slots = await self._get_available_slots_from_calendar()
-            
+
             if not available_slots:
-                print("   ⚠️  No suitable slots found - using fallback slots")
-                available_slots = self._generate_fallback_slots()
+                if allow_fallback:
+                    print("   ⚠️  No suitable slots found - using fallback slots")
+                    available_slots = self._generate_fallback_slots()
+                else:
+                    print("   ⚠️  No suitable slots found and allow_fallback_slots=False")
+                    available_slots = []
             else:
                 print(f"   ✅ Found {len(available_slots)} available slots")
         
@@ -217,7 +231,7 @@ class CalendarSchedulingAgent:
                 "scheduled_so_far": scheduled_count,
                 "remaining_to_schedule": unscheduled_count
             }
-        else:
+        elif allow_fallback:
             print(f"\n❌ FAILED: No candidates could be scheduled - USING FALLBACK")
             fallback_slots = self._generate_fallback_slots()
             forced_interviews = []
@@ -249,6 +263,15 @@ class CalendarSchedulingAgent:
                     "title": "No Available Time Slots",
                     "message": "No available time slots found in the calendar. Please upload a calendar with available time slots."
                 }
+        else:
+            print(f"\n⚠️ No available calendar slots found and allow_fallback_slots=False")
+            result["status"] = "no_slots"
+            result["message"] = "No available time slots found in the calendar and fallback slots are disabled."
+            result["frontend_action"] = {
+                "type": "upload_calendar",
+                "title": "No Available Time Slots",
+                "message": "No available time slots found in the calendar and fallback slots are disabled. Please provide an iCal URL or configure manual slots."
+            }
         
         # Store result for saving
         self.last_result = result
@@ -558,23 +581,24 @@ class CalendarSchedulingAgent:
             elif transparency == 'OPAQUE':
                 is_available = False
             
-            # Generate meet link if available
+            # Extract real meeting link from calendar event if present, else create a live Jitsi Meet room
             meet_link = ""
             if is_available:
-                meet_pattern = r'https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}'
+                meet_pattern = r'https?://(?:meet\.google\.com|zoom\.us|teams\.microsoft\.com|meet\.jit\.si)/[^\s<>"\']+'
                 if description:
                     match = re.search(meet_pattern, description, re.IGNORECASE)
                     if match:
                         meet_link = match.group(0)
-                
+
                 if not meet_link:
                     location = str(event.get('LOCATION', ''))
                     match = re.search(meet_pattern, location, re.IGNORECASE)
                     if match:
                         meet_link = match.group(0)
-                        
+
                 if not meet_link:
-                    meet_link = f"https://meet.google.com/cal-{start_dt.strftime('%Y%m%d-%H%M')}"
+                    safe_panel = re.sub(r'[^A-Za-z0-9]+', '', panel_name) or 'Panel'
+                    meet_link = f"https://meet.jit.si/HireIQ-{safe_panel}-{start_dt.strftime('%Y%m%d-%H%M')}"
             
             return {
                 "date": start_dt.strftime("%Y-%m-%d"),
@@ -705,7 +729,8 @@ class CalendarSchedulingAgent:
             if original_meet_link:
                 meet_link = original_meet_link
             else:
-                meet_link = f"https://meet.google.com/{panel_name.lower()}-{current_time.strftime('%Y%m%d-%H%M')}"
+                safe_panel = re.sub(r'[^A-Za-z0-9]+', '', panel_name) or 'Panel'
+                meet_link = f"https://meet.jit.si/HireIQ-{safe_panel}-{current_time.strftime('%Y%m%d-%H%M')}"
             
             slot = {
                 "date": date_str,
@@ -785,7 +810,7 @@ class CalendarSchedulingAgent:
                     "summary": f"Fallback Interview Slot - Panel {panel}",
                     "calendar_source": "fallback",
                     "slot_id": f"fallback_{panel}_{date_str}_{hour:02d}{minute:02d}",
-                    "meet_link": f"https://meet.google.com/fallback-{panel}-{date_str}-{hour:02d}{minute:02d}",
+                    "meet_link": f"https://meet.jit.si/HireIQ-{panel}-{date_str}-{hour:02d}{minute:02d}",
                     "panel_name": panel,
                     "is_available": True,
                     "sort_key": current_time,
@@ -898,3 +923,193 @@ class CalendarSchedulingAgent:
         ranks = [i.get("rank", 0) for i in scheduled_interviews]
         if ranks:
             print(f"   🏆 Rank distribution: {sorted(ranks)}")
+
+    def _get_google_access_token(self) -> Optional[str]:
+        """
+        Obtain a Google Calendar API OAuth2 access token from either:
+          1) OAuth2 refresh token (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN)
+          2) Service Account JSON (GOOGLE_CALENDAR_CREDENTIALS_JSON or config/google_calendar_credentials.json)
+        """
+        client_id = os.getenv("GOOGLE_CLIENT_ID") or self.calendar_config.get("google_client_id")
+        client_secret = os.getenv("GOOGLE_CLIENT_SECRET") or self.calendar_config.get("google_client_secret")
+        refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN") or self.calendar_config.get("google_refresh_token")
+
+        if client_id and client_secret and refresh_token:
+            try:
+                resp = requests.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_token,
+                        "grant_type": "refresh_token",
+                    },
+                    timeout=10,
+                )
+                if resp.ok and resp.json().get("access_token"):
+                    return str(resp.json()["access_token"])
+            except Exception:
+                pass
+
+        sa_json_env = os.getenv("GOOGLE_CALENDAR_CREDENTIALS_JSON")
+        sa_path = os.getenv("GOOGLE_CALENDAR_CREDENTIALS_PATH") or self.calendar_config.get(
+            "google_credentials_path", "config/google_calendar_credentials.json"
+        )
+        sa_info: Optional[Dict] = None
+        if sa_json_env:
+            try:
+                sa_info = json.loads(sa_json_env)
+            except Exception:
+                sa_info = None
+        elif sa_path and os.path.exists(sa_path):
+            try:
+                with open(sa_path, "r", encoding="utf-8") as f:
+                    sa_info = json.load(f)
+            except Exception:
+                sa_info = None
+
+        if not sa_info or not sa_info.get("private_key") or not sa_info.get("client_email"):
+            return None
+
+        try:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+
+            now = int(time.time())
+            header = base64.urlsafe_b64encode(
+                json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8")
+            ).rstrip(b"=")
+            claim = {
+                "iss": sa_info["client_email"],
+                "scope": "https://www.googleapis.com/auth/calendar.events",
+                "aud": "https://oauth2.googleapis.com/token",
+                "iat": now,
+                "exp": now + 3600,
+            }
+            payload = base64.urlsafe_b64encode(
+                json.dumps(claim).encode("utf-8")
+            ).rstrip(b"=")
+            signing_input = header + b"." + payload
+            private_key = serialization.load_pem_private_key(
+                sa_info["private_key"].encode("utf-8"), password=None
+            )
+            signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+            sig_b64 = base64.urlsafe_b64encode(signature).rstrip(b"=")
+            assertion = (signing_input + b"." + sig_b64).decode("ascii")
+
+            tok_resp = requests.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                    "assertion": assertion,
+                },
+                timeout=10,
+            )
+            if tok_resp.ok and tok_resp.json().get("access_token"):
+                return str(tok_resp.json()["access_token"])
+        except Exception:
+            return None
+        return None
+
+    async def create_google_calendar_event(
+        self,
+        slot: Dict,
+        job_title: str = "Interview",
+        interview_mode: str = "online",
+    ) -> Dict:
+        """
+        Create a real Google Calendar event (with Google Meet conference link when online)
+        if Google Calendar OAuth / Service Account credentials are configured.
+        """
+        token = await asyncio.to_thread(self._get_google_access_token)
+        if not token:
+            return {"created": False, "reason": "Google Calendar credentials not configured"}
+
+        calendar_id = (
+            os.getenv("GOOGLE_CALENDAR_ID")
+            or self.calendar_config.get("google_calendar_id")
+            or "primary"
+        )
+        date_str = str(slot.get("interview_date", "")).strip()
+        time_str = str(slot.get("interview_time", "10:00 AM")).strip()
+        try:
+            if "AM" in time_str.upper() or "PM" in time_str.upper():
+                start_naive = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %I:%M %p")
+            else:
+                start_naive = datetime.strptime(f"{date_str} {time_str[:5]}", "%Y-%m-%d %H:%M")
+            start_dt = self.local_timezone.localize(start_naive)
+        except Exception:
+            start_dt = datetime.now(self.local_timezone) + timedelta(days=1)
+
+        duration = int(slot.get("duration_minutes") or self.interview_duration or 60)
+        end_dt = start_dt + timedelta(minutes=duration)
+
+        attendees = []
+        cand_email = (slot.get("candidate_email") or "").strip()
+        if cand_email:
+            attendees.append({"email": cand_email})
+
+        event_body: Dict = {
+            "summary": f"HireIQ Interview: {slot.get('candidate_name', 'Candidate')} — {job_title}",
+            "description": f"Scheduled by HireIQ Calendar Agent ({slot.get('panel_name', 'Panel A')}).",
+            "start": {"dateTime": start_dt.isoformat(), "timeZone": str(self.local_timezone)},
+            "end": {"dateTime": end_dt.isoformat(), "timeZone": str(self.local_timezone)},
+            "attendees": attendees,
+        }
+        if interview_mode == "online":
+            event_body["conferenceData"] = {
+                "createRequest": {
+                    "requestId": str(uuid.uuid4()),
+                    "conferenceSolutionKey": {"type": "hangoutsMeet"},
+                }
+            }
+
+        def _post_event() -> Dict:
+            url = f"https://www.googleapis.com/calendar/v3/calendars/{urllib.parse.quote(calendar_id)}/events"
+            params = {"conferenceDataVersion": "1"} if interview_mode == "online" else {}
+            resp = requests.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                params=params,
+                json=event_body,
+                timeout=12,
+            )
+            if not resp.ok:
+                return {"created": False, "reason": f"Google Calendar API {resp.status_code}: {resp.text[:200]}"}
+            data = resp.json()
+            hangout = data.get("hangoutLink")
+            if not hangout:
+                for ep in data.get("conferenceData", {}).get("entryPoints", []):
+                    if ep.get("entryPointType") == "video" and ep.get("uri"):
+                        hangout = ep["uri"]
+                        break
+            return {
+                "created": True,
+                "event_id": data.get("id"),
+                "html_link": data.get("htmlLink"),
+                "meeting_link": hangout or slot.get("meeting_link", ""),
+            }
+
+        return await asyncio.to_thread(_post_event)
+
+    async def sync_confirmed_slots_to_google_calendar(
+        self,
+        slots: List[Dict],
+        job_title: str = "Interview",
+        interview_mode: str = "online",
+    ) -> List[Dict]:
+        """Write confirmed interview slots to Google Calendar if credentials are configured."""
+        if not slots:
+            return slots
+        updated_slots = []
+        for s in slots:
+            item = dict(s)
+            res = await self.create_google_calendar_event(item, job_title=job_title, interview_mode=interview_mode)
+            if res.get("created"):
+                item["google_event_id"] = res.get("event_id")
+                item["google_calendar_link"] = res.get("html_link")
+                if res.get("meeting_link"):
+                    item["meeting_link"] = res["meeting_link"]
+                    item["meet_source"] = "google_calendar_api"
+            updated_slots.append(item)
+        return updated_slots

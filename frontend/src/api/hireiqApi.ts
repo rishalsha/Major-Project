@@ -195,10 +195,12 @@ export function subscribeWorkflowEvents(
     onEvent: (event: any) => void;
     onStatus: (statusData: { status: string; current_node?: string }) => void;
     onError?: (err: any) => void;
-  }
+  },
+  options?: { skipHistory?: boolean }
 ): () => void {
   const token = getStoredToken() || '';
-  const url = `${API_BASE}/api/workflows/${encodeURIComponent(runId)}/events?token=${encodeURIComponent(token)}`;
+  const skipParam = options?.skipHistory ? '&skip_history=1' : '';
+  const url = `${API_BASE}/api/workflows/${encodeURIComponent(runId)}/events?token=${encodeURIComponent(token)}${skipParam}`;
   const es = new EventSource(url);
 
   es.onmessage = (msg) => {
@@ -284,6 +286,7 @@ export async function submitBatchDecisions(payload: {
   runId: string;
   decisions: BatchDecisionItemPayload[];
   autoConfirmSlots?: boolean;
+  background?: boolean;
 }): Promise<any> {
   return apiFetch(`/api/workflows/${encodeURIComponent(payload.runId)}/review-decision`, {
     method: 'POST',
@@ -291,7 +294,21 @@ export async function submitBatchDecisions(payload: {
     body: JSON.stringify({
       incremental: true,
       auto_confirm_slots: payload.autoConfirmSlots ?? true,
+      background: payload.background ?? false,
       decisions: payload.decisions,
+    }),
+  });
+}
+
+export async function submitManualReviewDecisions(payload: {
+  runId: string;
+  items: Array<{ candidate_uid: string; action: 'APPROVE' | 'REJECT'; notes?: string }>;
+}): Promise<any> {
+  return apiFetch(`/api/workflows/${encodeURIComponent(payload.runId)}/manual-review-decision`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: payload.items,
     }),
   });
 }
@@ -314,5 +331,134 @@ export async function submitIncrementalDecision(payload: IncrementalDecisionPayl
         },
       ],
     }),
+  });
+}
+
+export async function confirmWorkflowSlots(payload: {
+  runId: string;
+  action: 'confirm' | 'request_new_availability' | 'return_to_recruiter';
+  newIcalUrl?: string;
+  manualSlots?: Array<Record<string, any>>;
+  background?: boolean;
+}): Promise<any> {
+  return apiFetch(`/api/workflows/${encodeURIComponent(payload.runId)}/confirm-slots`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: payload.action,
+      new_ical_url: payload.newIcalUrl || undefined,
+      manual_slots: payload.manualSlots || undefined,
+      background: payload.background ?? false,
+    }),
+  });
+}
+
+export interface SmtpSettings {
+  sender_email: string;
+  sender_name: string;
+  smtp_server: string;
+  smtp_port: number;
+  smtp_username: string;
+  has_credentials: boolean;
+  imap_server: string;
+  imap_port: number;
+  use_tls: boolean;
+  test_mode: boolean;
+}
+
+export async function fetchSmtpSettings(): Promise<SmtpSettings> {
+  return apiFetch('/api/settings/smtp');
+}
+
+export async function saveSmtpSettings(payload: {
+  sender_email: string;
+  sender_name: string;
+  smtp_server: string;
+  smtp_port: number;
+  smtp_username?: string;
+  smtp_password?: string;
+  imap_server?: string;
+  imap_port?: number;
+  use_tls: boolean;
+  test_mode: boolean;
+}): Promise<SmtpSettings> {
+  return apiFetch('/api/settings/smtp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function sendSmtpTestEmail(toEmail: string): Promise<{
+  test_mode: boolean;
+  emails_sent: number;
+  sent_emails: any[];
+  failed_emails: any[];
+}> {
+  return apiFetch('/api/settings/smtp/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to_email: toEmail }),
+  });
+}
+
+export interface CalendarSettings {
+  ical_url: string;
+  google_calendar_id: string;
+  timezone: string;
+  interview_duration_minutes: number;
+  buffer_minutes: number;
+  work_hours_start: string;
+  work_hours_end: string;
+  allow_fallback_slots: boolean;
+  has_google_credentials: boolean;
+}
+
+export async function fetchCalendarSettings(): Promise<CalendarSettings> {
+  return apiFetch('/api/settings/calendar');
+}
+
+export async function saveCalendarSettings(payload: {
+  ical_url?: string;
+  google_calendar_id?: string;
+  google_client_id?: string;
+  google_client_secret?: string;
+  google_refresh_token?: string;
+  timezone: string;
+  interview_duration_minutes: number;
+  buffer_minutes: number;
+  work_hours_start: string;
+  work_hours_end: string;
+  allow_fallback_slots: boolean;
+}): Promise<CalendarSettings> {
+  return apiFetch('/api/settings/calendar', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function submitInboundCandidateReply(payload: {
+  runId: string;
+  candidateEmail: string;
+  subject: string;
+  body: string;
+  candidateUid?: string;
+}): Promise<any> {
+  return apiFetch(`/api/workflows/${encodeURIComponent(payload.runId)}/inbound-reply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      candidate_email: payload.candidateEmail,
+      subject: payload.subject,
+      body: payload.body,
+      candidate_uid: payload.candidateUid || undefined,
+    }),
+  });
+}
+
+export async function pollCandidateImapReplies(runId: string): Promise<any> {
+  return apiFetch(`/api/workflows/${encodeURIComponent(runId)}/poll-replies`, {
+    method: 'POST',
   });
 }

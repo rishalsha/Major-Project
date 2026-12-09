@@ -119,13 +119,14 @@ class RecruitmentOrchestrator:
         from src.utils.jd_analyzer import SemanticJDAnalyzer
 
         self.workflow_config = workflow_config or WorkflowConfig()
+        self.use_llm = use_llm
         self.jd_analyzer = SemanticJDAnalyzer()
         self.input_validator = InputValidationAgent()
         self.parser_anonymizer = ResumeParserAnonymizerAgent()
         self.screening_agent = ResumeScreeningAgent(use_llm=use_llm)
         self.background_agent = BackgroundVerifierLocalAgent()
         self.ranking_agent = CandidateRankingAgent()
-        self.fairness_auditor = FairnessAuditAgent()
+        self.fairness_auditor = FairnessAuditAgent(use_llm=use_llm)
         self.scheduling_agent = CalendarSchedulingAgent()
         self.communication_agent = CommunicationAgent()
 
@@ -363,18 +364,62 @@ class RecruitmentOrchestrator:
             }],
         }
 
+    def _partition_bg_candidates(
+        self,
+        candidates: List[Dict[str, Any]],
+        permitted_sources_by_file: Dict[str, Dict[str, Any]],
+        user_wants_bg: Optional[bool],
+    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Partition resumes into those needing external verification (YES) vs direct bypass (NO)."""
+        if user_wants_bg is False or not candidates:
+            return [], list(candidates)
+        if user_wants_bg is True:
+            with_links = [
+                c for c in candidates
+                if permitted_sources_by_file.get(c.get("file", ""), {}).get("has_permitted_sources")
+            ]
+            # Even when run_background=True, skip candidates that have zero external links unless none exist
+            if with_links:
+                without_links = [
+                    c for c in candidates
+                    if not permitted_sources_by_file.get(c.get("file", ""), {}).get("has_permitted_sources")
+                ]
+                return with_links, without_links
+            return list(candidates), []
+        with_links = [
+            c for c in candidates
+            if permitted_sources_by_file.get(c.get("file", ""), {}).get("has_permitted_sources")
+        ]
+        without_links = [
+            c for c in candidates
+            if not permitted_sources_by_file.get(c.get("file", ""), {}).get("has_permitted_sources")
+        ]
+        return with_links, without_links
+
     async def _node_sync_join(self, state: RecruitmentState) -> Dict[str, Any]:
         valid_file_set = {
             item["file"] for item in state.get("validation_report", {}).get("valid_files", [])
         }
         parsed = state.get("parsed_candidates") or []
         validated_anonymized = [c for c in parsed if c.get("file") in valid_file_set]
+        permitted_sources = state.get("permitted_sources_by_file") or {}
+        config = state.get("workflow_config") or {}
+        with_links, without_links = self._partition_bg_candidates(
+            validated_anonymized,
+            permitted_sources,
+            config.get("run_background"),
+        )
 
         publish_live_event(state.get("run_id"), {
             "stage": "sync_join",
             "event_type": "node_completed",
             "node_id": "sync_join",
-            "details": {"validated_count": len(validated_anonymized)},
+            "details": {
+                "validated_count": len(validated_anonymized),
+                "total": len(state.get("resume_paths") or []),
+                "bg_yes_count": len(with_links),
+                "bg_no_count": len(without_links),
+            },
         })
 
         return {
@@ -385,6 +430,8 @@ class RecruitmentOrchestrator:
                 "event_type": "parallel_tracks_joined",
                 "details": {
                     "validated_anonymized_count": len(validated_anonymized),
+                    "bg_yes_count": len(with_links),
+                    "bg_no_count": len(without_links),
                     "rejected_count": len(state.get("validation_report", {}).get("rejected_files", [])),
                     "duplicate_count": len(state.get("validation_report", {}).get("duplicate_files", [])),
                 },
@@ -402,10 +449,14 @@ class RecruitmentOrchestrator:
         jd_analysis = state.get("jd_analysis") or {}
         job_description = state.get("job_description") or ""
 
+        def _on_screen_progress(evt: Dict[str, Any]) -> None:
+            publish_live_event(run_id, evt)
+
         screening_results = await self.screening_agent.screen_anonymized_candidates_async(
             anonymized_candidates=candidates,
             jd_analysis=jd_analysis,
             job_description=job_description,
+            on_progress=_on_screen_progress,
         )
 
         os.makedirs("output", exist_ok=True)
@@ -431,7 +482,7 @@ class RecruitmentOrchestrator:
         }
 
     def _route_after_sync_join(self, state: RecruitmentState) -> List[str]:
-        """Fan out to screening and background verification concurrently when verification applies."""
+        """Fan out to screening and background verification concurrently for candidates with external profiles."""
         jd_analysis = state.get("jd_analysis") or {}
         config = state.get("workflow_config") or {}
         is_technical = jd_analysis.get("is_technical", False)
@@ -440,12 +491,12 @@ class RecruitmentOrchestrator:
 
         candidates = state.get("validated_anonymized_candidates") or []
         permitted_sources = state.get("permitted_sources_by_file") or {}
-        any_sources = any(v.get("has_permitted_sources") for v in permitted_sources.values())
+        with_links, _ = self._partition_bg_candidates(candidates, permitted_sources, user_wants_bg)
 
         if user_wants_bg is False or not candidates:
             return ["screening"]
-        if any_sources or user_wants_bg is True or is_technical or needs_bg:
-            return ["screening", "background_verification"]
+        if with_links or user_wants_bg is True or is_technical or needs_bg:
+            return ["screening", "background_verification"] if with_links else ["screening"]
         return ["screening"]
 
     async def _node_background_verification(self, state: RecruitmentState) -> Dict[str, Any]:
@@ -454,11 +505,23 @@ class RecruitmentOrchestrator:
         validated_candidates = state.get("validated_anonymized_candidates") or []
         pii_vault = state.get("pii_vault") or {}
         permitted_sources = state.get("permitted_sources_by_file") or {}
+        config = state.get("workflow_config") or {}
+
+        source_pool = validated_candidates if not screening_results else screening_results.get("eligible_candidates", [])
+        with_links, without_links = self._partition_bg_candidates(
+            source_pool,
+            permitted_sources,
+            config.get("run_background"),
+        )
 
         publish_live_event(run_id, {
             "stage": "background_verification",
             "event_type": "node_started",
             "node_id": "background_verification",
+            "details": {
+                "bg_yes_count": len(with_links),
+                "bg_no_count": len(without_links),
+            },
         })
 
         def _on_bg_progress(evt: Dict[str, Any]) -> None:
@@ -468,15 +531,24 @@ class RecruitmentOrchestrator:
             screening_output=screening_results,
             pii_vault=pii_vault,
             permitted_sources_by_file=permitted_sources,
-            candidates_list=validated_candidates if not screening_results else None,
+            candidates_list=with_links,
             on_progress=_on_bg_progress,
         )
+        bg_results["verification_routing"] = {
+            "yes_count": len(with_links),
+            "no_count": len(without_links),
+        }
 
         publish_live_event(run_id, {
             "stage": "background_verification",
             "event_type": "node_completed",
             "node_id": "background_verification",
-            "details": {"verified_count": bg_results.get("verified_count", 0)},
+            "details": {
+                "verified_count": bg_results.get("verified_count", 0),
+                "total": len(validated_candidates),
+                "bg_yes_count": len(with_links),
+                "bg_no_count": len(without_links),
+            },
         })
 
         # Omit current_step because screening may run in the same superstep
@@ -485,46 +557,89 @@ class RecruitmentOrchestrator:
             "audit_events": [{
                 "stage": "background_verification",
                 "event_type": "claims_verified",
-                "details": {"verified_count": bg_results.get("verified_count", 0)},
+                "details": {
+                    "verified_count": bg_results.get("verified_count", 0),
+                    "bg_yes_count": len(with_links),
+                    "bg_no_count": len(without_links),
+                },
             }],
         }
 
     async def _node_ranking(self, state: RecruitmentState) -> Dict[str, Any]:
-        publish_live_event(state.get("run_id"), {
+        run_id = state.get("run_id")
+        publish_live_event(run_id, {
             "stage": "ranking",
             "event_type": "node_started",
             "node_id": "candidate_ranking",
         })
-        bg_results = state.get("background_results") or {}
+        bg_results = dict(state.get("background_results") or {})
+        screening_results = state.get("screening_results") or {}
+        eligible_candidates = screening_results.get("eligible_candidates") or []
+        verif_by_uid = bg_results.get("verification_details_by_uid") or {}
+        eligible_bg_yes = sum(1 for c in eligible_candidates if c.get("candidate_uid") in verif_by_uid)
+        eligible_bg_no = max(0, len(eligible_candidates) - eligible_bg_yes)
+        if bg_results:
+            bg_results["eligible_verification_routing"] = {
+                "yes_count": eligible_bg_yes,
+                "no_count": eligible_bg_no,
+            }
+
         ranking_input = {
-            "screening_results": state.get("screening_results") or {},
+            "screening_results": screening_results,
             "verified_candidates": bg_results.get("verified_candidates", []),
-            "verification_details_by_uid": bg_results.get("verification_details_by_uid", {}),
+            "verification_details_by_uid": verif_by_uid,
             "jd_analysis": state.get("jd_analysis") or {},
             "job_description": state.get("job_description") or "",
         }
-        ranking_results = await self.ranking_agent.rank_candidates_async(ranking_input) or {
+
+        def _on_rank_progress(evt: Dict[str, Any]) -> None:
+            publish_live_event(run_id, evt)
+
+        ranking_results = await self.ranking_agent.rank_candidates_async(
+            ranking_input,
+            on_progress=_on_rank_progress,
+        ) or {
             "ranking_report": {"ranked_candidates": [], "total_candidates_ranked": 0},
             "candidates": [],
         }
+        anon_by_uid = {
+            c.get("candidate_uid"): c
+            for c in (state.get("validated_anonymized_candidates") or [])
+            if c.get("candidate_uid")
+        }
+        for rc in ranking_results.get("ranking_report", {}).get("ranked_candidates", []):
+            anon = anon_by_uid.get(rc.get("candidate_uid")) or {}
+            if not rc.get("education") and anon.get("education"):
+                rc["education"] = anon["education"]
+            if not rc.get("location") and anon.get("location"):
+                rc["location"] = anon["location"]
         publish_live_event(state.get("run_id"), {
             "stage": "ranking",
             "event_type": "node_completed",
             "node_id": "candidate_ranking",
-            "details": {"total_ranked": ranking_results.get("ranking_report", {}).get("total_candidates_ranked", 0)},
+            "details": {
+                "total_ranked": ranking_results.get("ranking_report", {}).get("total_candidates_ranked", 0),
+                "bg_yes_count": eligible_bg_yes,
+                "bg_no_count": eligible_bg_no,
+            },
         })
 
-        return {
+        ret: Dict[str, Any] = {
             "ranking_results": ranking_results,
             "current_step": "ranking_completed",
             "audit_events": [{
                 "stage": "ranking",
                 "event_type": "candidates_ranked",
                 "details": {
-                    "total_ranked": ranking_results.get("ranking_report", {}).get("total_candidates_ranked", 0)
+                    "total_ranked": ranking_results.get("ranking_report", {}).get("total_candidates_ranked", 0),
+                    "bg_yes_count": eligible_bg_yes,
+                    "bg_no_count": eligible_bg_no,
                 },
             }],
         }
+        if bg_results:
+            ret["background_results"] = bg_results
+        return ret
 
     async def _node_fairness_audit(self, state: RecruitmentState) -> Dict[str, Any]:
         publish_live_event(state.get("run_id"), {
@@ -532,11 +647,12 @@ class RecruitmentOrchestrator:
             "event_type": "node_started",
             "node_id": "fairness_audit",
         })
-        audit_report = self.fairness_auditor.audit(
+        audit_report = await self.fairness_auditor.audit_async(
             ranking_results=state.get("ranking_results") or {},
             anonymized_candidates=state.get("validated_anonymized_candidates") or [],
             screening_results=state.get("screening_results") or {},
             jd_analysis=state.get("jd_analysis") or {},
+            job_description=state.get("job_description") or "",
         )
 
         # Attach fairness audit flags directly onto ranked candidates for convenience
@@ -548,11 +664,20 @@ class RecruitmentOrchestrator:
                 rc["fairness_flags"] = audit_by_uid[uid]["flags"]
                 rc["gate_status"] = audit_by_uid[uid]["gate_status"]
 
+        total_ranked_count = len(ranking_results.get("ranking_report", {}).get("ranked_candidates", []))
+        flagged_count = audit_report.get("flagged_count", 0)
+        passed_count = max(0, total_ranked_count - flagged_count)
+
         publish_live_event(state.get("run_id"), {
             "stage": "fairness_audit",
             "event_type": "node_completed",
             "node_id": "fairness_audit",
-            "details": {"overall_gate": audit_report.get("overall_gate")},
+            "details": {
+                "overall_gate": audit_report.get("overall_gate"),
+                "flagged_count": flagged_count,
+                "passed_count": passed_count,
+                "total_ranked": total_ranked_count,
+            },
         })
 
         return {
@@ -566,7 +691,8 @@ class RecruitmentOrchestrator:
                 "details": {
                     "overall_gate": audit_report.get("overall_gate"),
                     "bias_flags_count": audit_report.get("bias_flags_count"),
-                    "flagged_count": audit_report.get("flagged_count"),
+                    "flagged_count": flagged_count,
+                    "passed_count": passed_count,
                 },
             }],
         }
@@ -972,13 +1098,15 @@ class RecruitmentOrchestrator:
                     "anonymized_profile": {
                         "candidate_uid": uid,
                         "skills": rc.get("skills", []),
+                        "education": rc.get("education", []),
+                        "location": rc.get("location", "Not specified"),
                         "experience_years": rc.get("experience_years", 0),
                     },
                     "evidence": rc.get("evidence", []),
                     "explanations": rc.get("explanations", {}),
                     "confidence_score": rc.get("confidence_score"),
                     "fairness_flags": rc.get("fairness_flags", []),
-                    "review_status": "resolved" if decision else ("manual_review" if rc.get("fairness_flags") else "pending"),
+                    "review_status": "resolved" if decision else (rc.get("review_status") or ("manual_review" if rc.get("fairness_flags") else "pending")),
                     "recruiter_decision": decision,
                     "decision_notes": rc.get("decision_notes", ""),
                     "slot_confirmed": bool(state.get("slot_confirmed") and slot),
@@ -1310,7 +1438,7 @@ class RecruitmentOrchestrator:
                         "duration_minutes": 60,
                         "status": "scheduled",
                         "interview_mode": interview_mode,
-                        "meeting_link": f"https://meet.google.com/hireiq-{cand['candidate_uid'].lower()}",
+                        "meeting_link": f"https://meet.jit.si/HireIQ-{(run_id or 'run')[:8]}-{cand['candidate_uid']}",
                         "panel_name": "Panel A",
                         "slot_id": f"manual_{cand['candidate_uid']}",
                         "custom_subject": cand.get("custom_subject"),
@@ -1363,8 +1491,75 @@ class RecruitmentOrchestrator:
             sched_by_uid[s["candidate_uid"]] = s
         merged_sched = list(sched_by_uid.values())
         state["scheduled_interviews"] = {"status": "complete", "scheduled_interviews": merged_sched}
+        state["approved_candidates"] = newly_approved
+        state["rejected_or_hold_candidates"] = newly_rejected_or_hold
+
+        total_approved_so_far = sum(
+            1 for d in existing_decisions.values() if d.get("decision") == "APPROVE INTERVIEW"
+        )
+        total_rejected_so_far = sum(
+            1 for d in existing_decisions.values() if d.get("decision") != "APPROVE INTERVIEW"
+        )
+        publish_live_event(run_id, {
+            "stage": "recruiter_decision",
+            "event_type": "node_completed",
+            "node_id": "recruiter_decision",
+            "details": {
+                "hasApproved": total_approved_so_far > 0,
+                "hasRejected": total_rejected_so_far > 0,
+                "approvedCount": total_approved_so_far,
+                "rejectedCount": total_rejected_so_far,
+            },
+        })
+
+        should_auto_confirm = bool(config.get("auto_confirm_slots", True))
+        if newly_scheduled and not should_auto_confirm:
+            db.save_interview_slots(
+                run_id=run_id,
+                session_id=state.get("session_id"),
+                slots=merged_sched,
+                confirmation_status="proposed",
+            )
+            state["slot_confirmed"] = False
+            state["status"] = "awaiting_slot_confirmation"
+            state["current_step"] = "awaiting_slot_confirmation"
+            state["requires_frontend_action"] = True
+            state["frontend_action"] = {
+                "type": "slot_confirmation",
+                "title": "Confirm Proposed Interview Slots",
+                "message": "Review proposed interview slots and confirm or request new availability.",
+                "proposed_slots": merged_sched,
+            }
+            state["communication_results"] = {
+                "status": "pending_slot_confirmation",
+                "emails_sent": len(existing_invites) + len(existing_status_emails),
+                "invitations": {"sent_emails": existing_invites, "emails_sent": len(existing_invites)},
+                "status_notifications": {"sent_emails": existing_status_emails, "emails_sent": len(existing_status_emails)},
+            }
+            publish_live_event(run_id, {
+                "stage": "scheduling",
+                "event_type": "node_completed",
+                "node_id": "interview_scheduling",
+                "details": {"scheduled_count": len(merged_sched), "needs_new_slot_count": 0},
+            })
+            publish_live_event(run_id, {
+                "stage": "scheduling",
+                "event_type": "workflow_status",
+                "status": "awaiting_slot_confirmation",
+                "current_node": "awaiting_slot_confirmation",
+            })
+            await self._node_persist_dashboard(state)
+            return dict(state)
 
         if newly_scheduled:
+            newly_scheduled = await self.scheduling_agent.sync_confirmed_slots_to_google_calendar(
+                newly_scheduled,
+                job_title=job_title,
+                interview_mode=interview_mode,
+            )
+            by_uid_sync = {s.get("candidate_uid"): s for s in newly_scheduled if s.get("candidate_uid")}
+            merged_sched = [by_uid_sync.get(s.get("candidate_uid"), s) for s in merged_sched]
+            state["scheduled_interviews"] = {"status": "complete", "scheduled_interviews": merged_sched}
             db.save_interview_slots(
                 run_id=run_id,
                 session_id=state.get("session_id"),
@@ -1372,6 +1567,12 @@ class RecruitmentOrchestrator:
                 confirmation_status="confirmed",
             )
             state["slot_confirmed"] = True
+            publish_live_event(run_id, {
+                "stage": "scheduling",
+                "event_type": "node_completed",
+                "node_id": "interview_scheduling",
+                "details": {"scheduled_count": len(merged_sched), "needs_new_slot_count": 0},
+            })
             invite_res = await self.communication_agent.send_interview_confirmation(
                 scheduled_interviews=newly_scheduled,
                 interview_mode=interview_mode,
@@ -1397,6 +1598,30 @@ class RecruitmentOrchestrator:
         state["current_step"] = "communication_completed" if all_decided else "awaiting_recruiter_review"
         state["requires_frontend_action"] = not all_decided
 
+        publish_live_event(run_id, {
+            "stage": "communication",
+            "event_type": "node_completed",
+            "node_id": "communication_agent",
+            "details": {"emails_sent": state["communication_results"]["emails_sent"]},
+        })
+        publish_live_event(run_id, {
+            "stage": "persist",
+            "event_type": "node_completed",
+            "node_id": "sqlite_store",
+        })
+        if all_decided:
+            publish_live_event(run_id, {
+                "stage": "dashboard",
+                "event_type": "node_completed",
+                "node_id": "dashboard_output",
+            })
+        publish_live_event(run_id, {
+            "stage": "communication",
+            "event_type": "workflow_status",
+            "status": state["status"],
+            "current_node": state["current_step"],
+        })
+
         state.setdefault("audit_events", []).append({
             "stage": "communication",
             "event_type": "incremental_decision_dispatched",
@@ -1405,6 +1630,130 @@ class RecruitmentOrchestrator:
                 "approved": len(newly_approved),
                 "rejected_or_hold": len(newly_rejected_or_hold),
                 "all_decided": all_decided,
+            },
+        })
+
+        await self._node_persist_dashboard(state)
+        return dict(state)
+
+    async def resolve_manual_review_decisions(
+        self,
+        run_id: str,
+        items: List[Dict[str, Any]],
+        reviewer: str = "recruiter",
+    ) -> Dict[str, Any]:
+        """
+        Resolve flagged items in the Manual Review Queue separately from Human Recruiter Review:
+          - action='APPROVE': clears the candidate so they appear in the Human Recruiter Review shortlist.
+          - action='REJECT': rejects the candidate in Manual Review Queue (not listed for Human Review).
+        """
+        record = db.get_workflow_run(run_id)
+        if not record:
+            raise KeyError(f"Workflow run {run_id} not found")
+
+        state: RecruitmentState = dict(record["state"])
+        ranked = state.get("ranking_results", {}).get("ranking_report", {}).get("ranked_candidates", [])
+        pii_vault = state.get("pii_vault") or {}
+        existing_decisions: Dict[str, Dict[str, Any]] = dict(state.get("recruiter_decisions") or {})
+        config = state.get("workflow_config") or {}
+        job_title = state.get("jd_analysis", {}).get("job_title") or config.get("job_title", "Position")
+        company_name = config.get("company_name", "Our Company")
+
+        existing_comm = state.get("communication_results") or {}
+        existing_invites = list(existing_comm.get("invitations", {}).get("sent_emails", []))
+        existing_status_emails = list(existing_comm.get("status_notifications", {}).get("sent_emails", []))
+
+        action_by_uid: Dict[str, Dict[str, Any]] = {}
+        for item in items:
+            uid = item["candidate_uid"]
+            action_by_uid[uid] = {
+                "action": str(item.get("action", "APPROVE")).upper(),
+                "notes": item.get("notes", ""),
+            }
+
+        approved_uids: List[str] = []
+        rejected_uids: List[str] = []
+        newly_rejected_payloads: List[Dict[str, Any]] = []
+
+        for rc in ranked:
+            uid = rc.get("candidate_uid") or rc.get("name", "")
+            if uid not in action_by_uid:
+                continue
+            entry = action_by_uid[uid]
+            action = entry["action"]
+            notes = entry["notes"]
+
+            db.resolve_manual_review_item(
+                run_id=run_id,
+                candidate_uid=uid,
+                decision=action,
+                reviewer=reviewer,
+                notes=notes,
+            )
+
+            if action == "APPROVE":
+                approved_uids.append(uid)
+                rc["manual_review_resolution"] = "APPROVED_FOR_HUMAN_REVIEW"
+                rc["review_status"] = "cleared_for_human_review"
+                rc["decision_notes"] = notes
+            else:
+                rejected_uids.append(uid)
+                rc["manual_review_resolution"] = "REJECTED_IN_MANUAL_REVIEW"
+                rc["review_status"] = "rejected_manual_review"
+                rc["recruiter_decision"] = "REJECT"
+                rc["decision_notes"] = notes
+                existing_decisions[uid] = {
+                    "decision": "REJECT",
+                    "notes": notes,
+                    "reviewer": reviewer,
+                }
+                vault_info = pii_vault.get(uid, {})
+                real_name = vault_info.get("name") or rc.get("real_name") or rc.get("name") or uid
+                real_email = vault_info.get("email") or rc.get("email") or ""
+                rc["real_name"] = real_name
+                rc["email"] = real_email
+                newly_rejected_payloads.append({
+                    **rc,
+                    "candidate_uid": uid,
+                    "name": real_name,
+                    "candidate_name": real_name,
+                    "candidate_email": real_email,
+                    "decision": "REJECT",
+                })
+
+        state["recruiter_decisions"] = existing_decisions
+
+        if newly_rejected_payloads and config.get("send_status_emails", True):
+            status_res = await self.communication_agent.send_status_notifications(
+                status_candidates=newly_rejected_payloads,
+                company_name=company_name,
+                job_title=job_title,
+            )
+            existing_status_emails.extend(status_res.get("sent_emails", []))
+            state["communication_results"] = {
+                "status": "success",
+                "emails_sent": len(existing_invites) + len(existing_status_emails),
+                "invitations": {"sent_emails": existing_invites, "emails_sent": len(existing_invites)},
+                "status_notifications": {
+                    "sent_emails": existing_status_emails,
+                    "emails_sent": len(existing_status_emails),
+                },
+            }
+
+        all_decided = all(
+            (rc.get("candidate_uid") in existing_decisions)
+            for rc in ranked
+        ) if ranked else True
+        state["status"] = "completed" if all_decided else "awaiting_review"
+        state["current_step"] = "communication_completed" if all_decided else "awaiting_recruiter_review"
+        state["requires_frontend_action"] = not all_decided
+
+        state.setdefault("audit_events", []).append({
+            "stage": "manual_review_queue",
+            "event_type": "manual_review_resolved",
+            "details": {
+                "approved_for_human_review": approved_uids,
+                "rejected_in_manual_review": rejected_uids,
             },
         })
 
@@ -1453,19 +1802,67 @@ class RecruitmentOrchestrator:
             state["slot_confirmed"] = True
             scheduled = state.get("scheduled_interviews", {}).get("scheduled_interviews", [])
             if scheduled:
+                cfg = state.get("workflow_config") or {}
+                job_t = state.get("jd_analysis", {}).get("job_title") or cfg.get("job_title", "Position")
+                scheduled = await self.scheduling_agent.sync_confirmed_slots_to_google_calendar(
+                    scheduled,
+                    job_title=job_t,
+                    interview_mode=cfg.get("interview_mode", "online"),
+                )
+                state["scheduled_interviews"] = {
+                    "status": "complete",
+                    "scheduled_interviews": scheduled,
+                }
                 db.save_interview_slots(run_id, state.get("session_id"), scheduled, confirmation_status="confirmed")
             db.add_audit_log("scheduling", "slots_confirmed", {"count": len(scheduled)}, run_id=run_id, session_id=state.get("session_id"), actor="recruiter")
             # Run communication -> persist_dashboard directly via phase2 helper nodes
             comm_updates = await self._node_communication(state)
             state.update(comm_updates)
+            existing_decisions = state.get("recruiter_decisions") or {}
+            ranked = state.get("ranking_results", {}).get("ranking_report", {}).get("ranked_candidates", [])
+            all_decided = all((rc.get("candidate_uid") in existing_decisions) for rc in ranked) if ranked else True
+            if not all_decided:
+                state["status"] = "awaiting_review"
+                state["current_step"] = "awaiting_recruiter_review"
+                state["requires_frontend_action"] = True
             persist_updates = await self._node_persist_dashboard(state)
             state.update(persist_updates)
+            publish_live_event(run_id, {
+                "stage": "communication",
+                "event_type": "node_completed",
+                "node_id": "communication_agent",
+                "details": {"emails_sent": state.get("communication_results", {}).get("emails_sent", 0)},
+            })
+            publish_live_event(run_id, {
+                "stage": "persist",
+                "event_type": "node_completed",
+                "node_id": "sqlite_store",
+            })
+            if all_decided:
+                publish_live_event(run_id, {
+                    "stage": "dashboard",
+                    "event_type": "node_completed",
+                    "node_id": "dashboard_output",
+                })
+            publish_live_event(run_id, {
+                "stage": "communication",
+                "event_type": "workflow_status",
+                "status": state.get("status", "completed"),
+                "current_node": state.get("current_step", "communication_completed"),
+            })
             return dict(state)
 
         if action_norm == "request_new_availability":
             if new_ical_url:
                 state.setdefault("workflow_config", {})["ical_url"] = new_ical_url
                 self.workflow_config.ical_url = new_ical_url
+
+            publish_live_event(run_id, {
+                "stage": "scheduling",
+                "event_type": "node_completed",
+                "node_id": "request_new_availability",
+                "details": {"new_ical_url": bool(new_ical_url), "manual_slots": len(manual_slots or [])},
+            })
 
             if manual_slots:
                 state["scheduled_interviews"] = {"status": "complete", "scheduled_interviews": manual_slots}
@@ -1475,9 +1872,47 @@ class RecruitmentOrchestrator:
                 state.update(comm_updates)
                 persist_updates = await self._node_persist_dashboard(state)
                 state.update(persist_updates)
+                publish_live_event(run_id, {
+                    "stage": "communication",
+                    "event_type": "node_completed",
+                    "node_id": "communication_agent",
+                })
+                publish_live_event(run_id, {
+                    "stage": "persist",
+                    "event_type": "node_completed",
+                    "node_id": "sqlite_store",
+                })
+                publish_live_event(run_id, {
+                    "stage": "dashboard",
+                    "event_type": "node_completed",
+                    "node_id": "dashboard_output",
+                })
+                publish_live_event(run_id, {
+                    "stage": "communication",
+                    "event_type": "workflow_status",
+                    "status": state.get("status", "completed"),
+                    "current_node": state.get("current_step", "communication_completed"),
+                })
                 return dict(state)
 
             # Re-run scheduling node with updated calendar URL
+            if not state.get("approved_candidates"):
+                existing_decisions = state.get("recruiter_decisions") or {}
+                ranked = state.get("ranking_results", {}).get("ranking_report", {}).get("ranked_candidates", [])
+                pii_vault = state.get("pii_vault") or {}
+                rebuilt_approved = []
+                for rc in ranked:
+                    uid = rc.get("candidate_uid") or rc.get("name", "")
+                    dec = (existing_decisions.get(uid) or {}).get("decision") or rc.get("recruiter_decision")
+                    if dec == "APPROVE INTERVIEW":
+                        v = pii_vault.get(uid, {})
+                        rebuilt_approved.append({
+                            **rc,
+                            "candidate_uid": uid,
+                            "name": v.get("name") or rc.get("real_name") or rc.get("name") or uid,
+                            "candidate_email": v.get("email") or rc.get("email") or "",
+                        })
+                state["approved_candidates"] = rebuilt_approved
             sched_updates = await self._node_scheduling(state)
             state.update(sched_updates)
             state["slot_confirmed"] = False
@@ -1488,9 +1923,172 @@ class RecruitmentOrchestrator:
                 state.update(comm_updates)
             persist_updates = await self._node_persist_dashboard(state)
             state.update(persist_updates)
+            publish_live_event(run_id, {
+                "stage": "scheduling",
+                "event_type": "node_completed",
+                "node_id": "interview_scheduling",
+                "details": {"scheduled_count": len(state.get("scheduled_interviews", {}).get("scheduled_interviews", []))},
+            })
+            publish_live_event(run_id, {
+                "stage": "scheduling",
+                "event_type": "workflow_status",
+                "status": state.get("status", "awaiting_slot_confirmation"),
+                "current_node": state.get("current_step", "awaiting_slot_confirmation"),
+            })
             return dict(state)
 
         raise ValueError(f"Unsupported slot confirmation action: {action}")
+
+    async def process_candidate_reply(
+        self,
+        run_id: str,
+        candidate_email: str,
+        subject: str,
+        body: str,
+        candidate_uid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Process an inbound candidate email reply (via webhook, manual paste, or IMAP poll).
+        Classifies intent ('confirm' | 'reschedule' | 'decline') and updates workflow/slot state.
+        """
+        record = db.get_workflow_run(run_id)
+        if not record:
+            raise KeyError(f"Workflow run {run_id} not found")
+
+        state: RecruitmentState = dict(record["state"])
+        ranked = state.get("ranking_results", {}).get("ranking_report", {}).get("ranked_candidates", [])
+        pii_vault = state.get("pii_vault") or {}
+        scheduled = list(state.get("scheduled_interviews", {}).get("scheduled_interviews", []))
+
+        target_uid = candidate_uid
+        norm_email = candidate_email.strip().lower()
+        if not target_uid and norm_email:
+            for uid, info in pii_vault.items():
+                if str(info.get("email", "")).strip().lower() == norm_email:
+                    target_uid = uid
+                    break
+        if not target_uid and norm_email:
+            for s in scheduled:
+                if str(s.get("candidate_email", "")).strip().lower() == norm_email:
+                    target_uid = s.get("candidate_uid")
+                    break
+
+        llm_helper = getattr(self.screening_agent, "llm_helper", None) if self.use_llm else None
+        parsed = self.communication_agent.parse_candidate_reply(subject, body, llm_helper=llm_helper)
+        intent = parsed["intent"]
+
+        if intent == "confirm":
+            for s in scheduled:
+                if not target_uid or s.get("candidate_uid") == target_uid:
+                    s["status"] = "confirmed"
+                    s["candidate_reply_note"] = parsed["summary"]
+            if scheduled:
+                state["scheduled_interviews"] = {"status": "complete", "scheduled_interviews": scheduled}
+                db.save_interview_slots(run_id, state.get("session_id"), scheduled, confirmation_status="confirmed")
+            state["slot_confirmed"] = True
+            state.setdefault("audit_events", []).append({
+                "stage": "communication",
+                "event_type": "candidate_reply_confirmed",
+                "candidate_uid": target_uid,
+                "details": {"email": candidate_email, **parsed},
+            })
+        elif intent == "reschedule":
+            for s in scheduled:
+                if not target_uid or s.get("candidate_uid") == target_uid:
+                    s["status"] = "reschedule_requested"
+                    if parsed.get("proposed_date"):
+                        s["interview_date"] = str(parsed["proposed_date"])
+                    if parsed.get("proposed_time"):
+                        s["interview_time"] = str(parsed["proposed_time"])
+                    s["candidate_reply_note"] = parsed["summary"]
+            state["scheduled_interviews"] = {"status": "reschedule_requested", "scheduled_interviews": scheduled}
+            if scheduled:
+                db.save_interview_slots(run_id, state.get("session_id"), scheduled, confirmation_status="proposed")
+            state["slot_confirmed"] = False
+            state["slot_confirmation_action"] = "request_new_availability"
+            state["status"] = "awaiting_slot_confirmation"
+            state["current_step"] = "request_new_availability"
+            state["requires_frontend_action"] = True
+            state["frontend_action"] = {
+                "type": "request_new_availability",
+                "title": "Candidate Requested New Availability",
+                "message": parsed["summary"],
+                "proposed_slots": scheduled,
+            }
+            state.setdefault("audit_events", []).append({
+                "stage": "scheduling",
+                "event_type": "candidate_reply_reschedule_requested",
+                "candidate_uid": target_uid,
+                "details": {"email": candidate_email, **parsed},
+            })
+        else:  # decline
+            existing_decisions = dict(state.get("recruiter_decisions") or {})
+            if target_uid:
+                existing_decisions[target_uid] = {
+                    "decision": "REJECT",
+                    "notes": f"Candidate declined via email: {parsed['summary']}",
+                    "reviewer": "candidate_reply",
+                }
+                for rc in ranked:
+                    if rc.get("candidate_uid") == target_uid:
+                        rc["recruiter_decision"] = "REJECT"
+                        rc["decision_notes"] = existing_decisions[target_uid]["notes"]
+            state["recruiter_decisions"] = existing_decisions
+            state["scheduled_interviews"] = {
+                "status": "updated",
+                "scheduled_interviews": [s for s in scheduled if s.get("candidate_uid") != target_uid],
+            }
+            state.setdefault("audit_events", []).append({
+                "stage": "communication",
+                "event_type": "candidate_reply_declined",
+                "candidate_uid": target_uid,
+                "details": {"email": candidate_email, **parsed},
+            })
+
+        await self._node_persist_dashboard(state)
+        return {
+            "run_id": run_id,
+            "candidate_uid": target_uid,
+            "parsed_reply": parsed,
+            "status": state.get("status"),
+            "current_step": state.get("current_step"),
+            "scheduled_interviews": state.get("scheduled_interviews", {}),
+            "state": state,
+        }
+
+    async def poll_and_process_candidate_replies(self, run_id: str) -> Dict[str, Any]:
+        """Poll configured IMAP inbox for unseen candidate replies matching this workflow run."""
+        record = db.get_workflow_run(run_id)
+        if not record:
+            raise KeyError(f"Workflow run {run_id} not found")
+        state = record["state"]
+        pii_vault = state.get("pii_vault") or {}
+        scheduled = state.get("scheduled_interviews", {}).get("scheduled_interviews", [])
+        expected = [
+            *(str(v.get("email", "")) for v in pii_vault.values()),
+            *(str(s.get("candidate_email", "")) for s in scheduled),
+        ]
+        poll_res = await self.communication_agent.poll_imap_replies(expected_emails=expected)
+        processed = []
+        for msg in poll_res.get("replies", []):
+            res = await self.process_candidate_reply(
+                run_id=run_id,
+                candidate_email=msg["sender_email"],
+                subject=msg["subject"],
+                body=msg["body"],
+            )
+            processed.append({
+                "candidate_uid": res.get("candidate_uid"),
+                "parsed_reply": res.get("parsed_reply"),
+                "status": res.get("status"),
+            })
+        return {
+            "configured": poll_res.get("configured", False),
+            "error": poll_res.get("error"),
+            "reason": poll_res.get("reason"),
+            "processed_count": len(processed),
+            "processed": processed,
+        }
 
     # ================================================================
     # LEGACY / COMPATIBILITY HELPERS

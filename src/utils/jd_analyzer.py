@@ -330,13 +330,19 @@ class SemanticJDAnalyzer:
             "job_title": "Position"
         }
 
-    def analyze_jd_for_pipeline(self, job_description: str, user_preferences: Optional[Dict] = None) -> Dict:
+    def analyze_jd_for_pipeline(
+        self,
+        job_description: str,
+        user_preferences: Optional[Dict] = None,
+        extracted: Optional[Dict] = None,
+    ) -> Dict:
         """
         1. JD Analysis Agent (Workflow 1/2 - Parallel Preparation Track)
         Extracts requirements, skills, evaluation criteria, scoring weights, and routing signals.
         """
         prefs = user_preferences or {}
-        extracted = self.extract_jd_details(job_description) if self.api_key else self._get_default_extraction()
+        if extracted is None:
+            extracted = self.extract_jd_details(job_description) if self.api_key else self._get_default_extraction()
         workflow_flags = self.reason_about_workflow(job_description, prefs)
 
         # Heuristic fallback enrichment when LLM extraction returns empty fields

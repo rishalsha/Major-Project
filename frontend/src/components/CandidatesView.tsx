@@ -18,22 +18,44 @@ interface CandidatesViewProps {
   candidates: Candidate[];
   emails: DispatchedEmail[];
   initialSelectedCandidateId?: string | null;
+  initialQueue?: 'human_review' | 'manual_queue' | 'all' | null;
+  isResolvingManualReview?: boolean;
   onProceedBatchDecisions: (approvedIds: string[], rejectedIds: string[]) => void;
+  onProceedManualReview: (approvedIds: string[], rejectedIds: string[]) => void;
   onViewWorkflow: () => void;
 }
 
-type CandidateFilter = 'all' | 'pending' | 'flagged' | 'approved' | 'rejected';
+type CandidateFilter = 'human_review' | 'manual_queue' | 'all' | 'approved' | 'rejected';
+
+function isPendingManualCandidate(c: Candidate): boolean {
+  if (c.manualReviewStatus) {
+    return c.manualReviewStatus === 'pending_manual_review';
+  }
+  return c.fairnessStatus === 'flagged_manual_review' && c.decision === 'pending';
+}
+
+function isHumanReviewCandidate(c: Candidate): boolean {
+  if (c.manualReviewStatus) {
+    return (
+      c.manualReviewStatus === 'none' ||
+      c.manualReviewStatus === 'approved_for_human_review'
+    );
+  }
+  return c.fairnessStatus !== 'flagged_manual_review';
+}
 
 export function CandidatesView({
   job,
   candidates,
   emails,
   initialSelectedCandidateId,
+  initialQueue,
+  isResolvingManualReview = false,
   onProceedBatchDecisions,
+  onProceedManualReview,
   onViewWorkflow,
 }: CandidatesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [filter, setFilter] = useState<CandidateFilter>('all');
   const [anonymizedPreview, setAnonymizedPreview] = useState(false);
   const [stagedDecisions, setStagedDecisions] = useState<Record<string, 'approved' | 'rejected'>>({});
 
@@ -41,6 +63,31 @@ export function CandidatesView({
     () => [...candidates].sort((a, b) => a.rank - b.rank),
     [candidates]
   );
+
+  const humanReviewCandidates = useMemo(
+    () => sortedCandidates.filter(isHumanReviewCandidate),
+    [sortedCandidates]
+  );
+
+  const manualQueueCandidates = useMemo(
+    () => sortedCandidates.filter(isPendingManualCandidate),
+    [sortedCandidates]
+  );
+
+  const resolveDefaultFilter = (
+    preferred?: 'human_review' | 'manual_queue' | 'all' | null
+  ): CandidateFilter => {
+    if (preferred) return preferred;
+    if (humanReviewCandidates.length > 0) return 'human_review';
+    if (manualQueueCandidates.length > 0) return 'manual_queue';
+    return 'all';
+  };
+
+  const [filter, setFilter] = useState<CandidateFilter>(() => resolveDefaultFilter(initialQueue));
+
+  useEffect(() => {
+    setFilter(resolveDefaultFilter(initialQueue));
+  }, [job.id, initialQueue]);
 
   // Keep only staged selections for candidates still pending in the active job
   useEffect(() => {
@@ -61,20 +108,28 @@ export function CandidatesView({
     });
   }, [job.id, sortedCandidates]);
 
-  const pendingCandidates = useMemo(
-    () => sortedCandidates.filter((c) => c.decision === 'pending'),
-    [sortedCandidates]
+  const pendingHumanCandidates = useMemo(
+    () => humanReviewCandidates.filter((c) => c.decision === 'pending'),
+    [humanReviewCandidates]
   );
 
-  const approvedPendingIds = useMemo(
-    () => pendingCandidates.filter((c) => stagedDecisions[c.id] === 'approved').map((c) => c.id),
-    [pendingCandidates, stagedDecisions]
+  const pendingManualCandidates = useMemo(
+    () => manualQueueCandidates.filter((c) => c.decision === 'pending'),
+    [manualQueueCandidates]
   );
 
-  // Any pending candidate not explicitly ticked (✓) is treated as rejected
-  const rejectedPendingIds = useMemo(
-    () => pendingCandidates.filter((c) => stagedDecisions[c.id] !== 'approved').map((c) => c.id),
-    [pendingCandidates, stagedDecisions]
+  const getQueueSplitIds = (queuePending: Candidate[]) => ({
+    approved: queuePending.filter((c) => stagedDecisions[c.id] === 'approved').map((c) => c.id),
+    rejected: queuePending.filter((c) => stagedDecisions[c.id] !== 'approved').map((c) => c.id),
+  });
+
+  const humanSplit = useMemo(
+    () => getQueueSplitIds(pendingHumanCandidates),
+    [pendingHumanCandidates, stagedDecisions]
+  );
+  const manualSplit = useMemo(
+    () => getQueueSplitIds(pendingManualCandidates),
+    [pendingManualCandidates, stagedDecisions]
   );
 
   const toggleStagedDecision = (candidateId: string, choice: 'approved' | 'rejected') => {
@@ -89,19 +144,31 @@ export function CandidatesView({
     });
   };
 
-  const selectTopPending = (count: number) => {
-    const next: Record<string, 'approved' | 'rejected'> = {};
-    pendingCandidates.forEach((c, idx) => {
-      next[c.id] = idx < count ? 'approved' : 'rejected';
+  const selectTopForQueue = (queuePending: Candidate[], count: number) => {
+    setStagedDecisions((prev) => {
+      const next = { ...prev };
+      queuePending.forEach((c, idx) => {
+        next[c.id] = idx < count ? 'approved' : 'rejected';
+      });
+      return next;
     });
-    setStagedDecisions(next);
+  };
+
+  const clearStagedForQueue = (queuePending: Candidate[]) => {
+    setStagedDecisions((prev) => {
+      const next = { ...prev };
+      queuePending.forEach((c) => {
+        delete next[c.id];
+      });
+      return next;
+    });
   };
 
   const filteredCandidates = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return sortedCandidates.filter((c) => {
-      if (filter === 'pending' && c.decision !== 'pending') return false;
-      if (filter === 'flagged' && c.fairnessStatus !== 'flagged_manual_review') return false;
+      if (filter === 'human_review' && !isHumanReviewCandidate(c)) return false;
+      if (filter === 'manual_queue' && !isPendingManualCandidate(c)) return false;
       if (filter === 'approved' && c.decision !== 'approved') return false;
       if (filter === 'rejected' && c.decision !== 'rejected') return false;
       if (!q) return true;
@@ -204,20 +271,20 @@ export function CandidatesView({
 
         <div
           role="group"
-          aria-label="Filter candidates by status"
+          aria-label="Filter candidates by review queue or decision status"
           className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start overflow-x-auto max-w-full"
         >
           {(
             [
+              {
+                id: 'human_review',
+                label: `Human Review (${humanReviewCandidates.length})`,
+              },
+              {
+                id: 'manual_queue',
+                label: `Manual Review Queue (${manualQueueCandidates.length})`,
+              },
               { id: 'all', label: `All (${sortedCandidates.length})` },
-              {
-                id: 'pending',
-                label: `Pending (${sortedCandidates.filter((c) => c.decision === 'pending').length})`,
-              },
-              {
-                id: 'flagged',
-                label: `Manual Queue (${sortedCandidates.filter((c) => c.fairnessStatus === 'flagged_manual_review').length})`,
-              },
               {
                 id: 'approved',
                 label: `Approved (${sortedCandidates.filter((c) => c.decision === 'approved').length})`,
@@ -234,7 +301,9 @@ export function CandidatesView({
               onClick={() => setFilter(tab.id)}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap tabular-nums ${
                 filter === tab.id
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? tab.id === 'manual_queue'
+                    ? 'bg-amber-50 text-amber-950 border border-amber-200 shadow-xs'
+                    : 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -244,35 +313,48 @@ export function CandidatesView({
         </div>
       </div>
 
-      {/* Final Batch Proceed Bar */}
-      {pendingCandidates.length > 0 && (
+      {/* Separate Queue Proceed Bars (Human Review vs Manual Review Queue) */}
+      {(filter === 'human_review' || filter === 'all') && pendingHumanCandidates.length > 0 && (
         <div
           role="region"
-          aria-label="Final decision proceed bar"
-          className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs"
+          aria-label="Human Review queue decision proceed bar"
+          className="bg-white border border-blue-200 rounded-xl px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs"
         >
           <div className="text-xs text-slate-600 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span className="font-display text-sm font-bold text-slate-900">
-                Final Shortlist Queue
+                Human Review Queue
+              </span>
+              <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-medium">
+                Fairness Passed
               </span>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono font-semibold">
-                ✓ Selected: {approvedPendingIds.length}
+                ✓ Selected: {humanSplit.approved.length}
               </span>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 font-mono font-semibold">
-                ✗ Rejected: {rejectedPendingIds.length}
+                ✗ Rejected: {humanSplit.rejected.length}
               </span>
+              {filter === 'human_review' && pendingManualCandidates.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setFilter('manual_queue')}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-medium hover:bg-amber-100"
+                >
+                  <AlertTriangle className="h-3 w-3 text-amber-700" />
+                  <span>{pendingManualCandidates.length} in separate Manual Review Queue →</span>
+                </button>
+              )}
             </div>
             <div>
-              Use <span className="font-semibold text-emerald-700">✓</span> to select candidates for interviews and <span className="font-semibold text-rose-700">✗</span> to reject (unticked pending candidates are rejected too), then click Proceed.
+              Applies only to fairness-passed candidates in <span className="font-semibold text-slate-800">Human Review</span> (unticked pending candidates here are rejected; Manual Review Queue is unaffected).
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {Object.keys(stagedDecisions).length > 0 && (
+            {pendingHumanCandidates.some((c) => stagedDecisions[c.id]) && (
               <button
                 type="button"
-                onClick={() => setStagedDecisions({})}
+                onClick={() => clearStagedForQueue(pendingHumanCandidates)}
                 className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900"
               >
                 Reset Ticks
@@ -280,12 +362,66 @@ export function CandidatesView({
             )}
             <button
               type="button"
-              onClick={() => onProceedBatchDecisions(approvedPendingIds, rejectedPendingIds)}
+              onClick={() => onProceedBatchDecisions(humanSplit.approved, humanSplit.rejected)}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
             >
               <Mail className="h-3.5 w-3.5" />
               <span>
-                Proceed · Send Emails ({approvedPendingIds.length} Approved, {rejectedPendingIds.length} Rejected)
+                Proceed Human Review ({humanSplit.approved.length} Approved, {humanSplit.rejected.length} Rejected)
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(filter === 'manual_queue' || filter === 'all') && pendingManualCandidates.length > 0 && (
+        <div
+          role="region"
+          aria-label="Manual Review queue decision proceed bar"
+          className="bg-amber-50/40 border border-amber-300 rounded-xl px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs"
+        >
+          <div className="text-xs text-slate-700 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-display text-sm font-bold text-amber-950">
+                Manual Review Queue
+              </span>
+              <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-medium">
+                Flagged · Fairness / Evidence Check
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono font-semibold">
+                ✓ Cleared: {manualSplit.approved.length}
+              </span>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 font-mono font-semibold">
+                ✗ Rejected: {manualSplit.rejected.length}
+              </span>
+            </div>
+            <div>
+              Only candidates approved (<span className="font-semibold text-emerald-700">✓</span>) here will be listed for <span className="font-semibold text-amber-950">Human Review</span>; unticked or <span className="font-semibold text-rose-700">✗</span> candidates are rejected and excluded from Human Review.
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {pendingManualCandidates.some((c) => stagedDecisions[c.id]) && (
+              <button
+                type="button"
+                disabled={isResolvingManualReview}
+                onClick={() => clearStagedForQueue(pendingManualCandidates)}
+                className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 disabled:opacity-50"
+              >
+                Reset Ticks
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={isResolvingManualReview}
+              onClick={() => onProceedManualReview(manualSplit.approved, manualSplit.rejected)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>
+                {isResolvingManualReview
+                  ? 'Updating Queues...'
+                  : `Proceed Manual Queue (${manualSplit.approved.length} → Human Review, ${manualSplit.rejected.length} Rejected)`}
               </span>
             </button>
           </div>
@@ -296,44 +432,69 @@ export function CandidatesView({
       {filteredCandidates.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
           <h2 className="font-display text-base font-semibold text-slate-900">
-            No candidates match this filter
+            {filter === 'human_review' && manualQueueCandidates.length > 0
+              ? 'No candidates cleared for Human Review yet'
+              : 'No candidates match this filter'}
           </h2>
           <p className="text-sm text-slate-500 mt-1">
-            Reset the status filter or search query to inspect the full ranked shortlist.
+            {filter === 'human_review' && manualQueueCandidates.length > 0
+              ? `${manualQueueCandidates.length} flagged candidate(s) are waiting in the Manual Review Queue. Only approved ones from Manual Review will be listed here.`
+              : 'Reset the status filter or search query to inspect the full ranked shortlist.'}
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              setFilter('all');
-              setSearchQuery('');
-            }}
-            className="mt-4 px-4 py-2 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg"
-          >
-            Show all candidates
-          </button>
+          {filter === 'human_review' && manualQueueCandidates.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setFilter('manual_queue')}
+              className="mt-4 px-4 py-2 text-sm font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-lg"
+            >
+              Open Manual Review Queue ({manualQueueCandidates.length})
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setFilter('all');
+                setSearchQuery('');
+              }}
+              className="mt-4 px-4 py-2 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg"
+            >
+              Show all candidates
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column: Ranked Applicant List */}
+          {/* Left Column: Queue-Separated Applicant List */}
           <section
             aria-label="Ranked applicant list"
             className="lg:col-span-4 bg-white border border-slate-200 rounded-xl overflow-hidden"
           >
             <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-              <span className="font-semibold text-slate-700">Ranked Shortlist</span>
-              {pendingCandidates.length > 1 ? (
+              <span className="font-semibold text-slate-700">
+                {filter === 'manual_queue'
+                  ? 'Manual Review Queue'
+                  : filter === 'human_review'
+                    ? 'Human Review Shortlist'
+                    : 'Ranked Applicants by Queue'}
+              </span>
+              {filter === 'human_review' && pendingHumanCandidates.length > 1 ? (
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => selectTopPending(Math.min(2, pendingCandidates.length))}
+                    onClick={() =>
+                      selectTopForQueue(
+                        pendingHumanCandidates,
+                        Math.min(2, pendingHumanCandidates.length)
+                      )
+                    }
                     className="px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded"
                   >
                     Tick Top 2
                   </button>
-                  {pendingCandidates.length >= 3 && (
+                  {pendingHumanCandidates.length >= 3 && (
                     <button
                       type="button"
-                      onClick={() => selectTopPending(3)}
+                      onClick={() => selectTopForQueue(pendingHumanCandidates, 3)}
                       className="px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded"
                     >
                       Tick Top 3
@@ -341,10 +502,24 @@ export function CandidatesView({
                   )}
                   <button
                     type="button"
-                    onClick={() => selectTopPending(pendingCandidates.length)}
+                    onClick={() =>
+                      selectTopForQueue(pendingHumanCandidates, pendingHumanCandidates.length)
+                    }
                     className="px-2 py-0.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
                   >
                     Tick All
+                  </button>
+                </div>
+              ) : filter === 'manual_queue' && pendingManualCandidates.length > 1 ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      selectTopForQueue(pendingManualCandidates, pendingManualCandidates.length)
+                    }
+                    className="px-2 py-0.5 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 rounded"
+                  >
+                    Clear All (✓)
                   </button>
                 </div>
               ) : (
@@ -352,8 +527,8 @@ export function CandidatesView({
               )}
             </div>
 
-            <ul className="divide-y divide-slate-100">
-              {filteredCandidates.map((cand) => {
+            {(() => {
+              const renderCandidateRow = (cand: Candidate) => {
                 const isSelected = selectedCandidate?.id === cand.id;
                 const isPending = cand.decision === 'pending';
                 const stagedChoice = isPending ? stagedDecisions[cand.id] : undefined;
@@ -396,8 +571,10 @@ export function CandidatesView({
                             <span className="text-slate-300" aria-hidden="true">
                               ·
                             </span>
-                            {cand.fairnessStatus === 'flagged_manual_review' ? (
-                              <span className="text-amber-700 font-medium">Manual review</span>
+                            {cand.manualReviewStatus === 'approved_for_human_review' ? (
+                              <span className="text-blue-700 font-medium">Cleared (Manual Review)</span>
+                            ) : cand.fairnessStatus === 'flagged_manual_review' ? (
+                              <span className="text-amber-700 font-medium">Manual queue</span>
                             ) : (
                               <span className="text-emerald-700">Fairness pass</span>
                             )}
@@ -483,8 +660,70 @@ export function CandidatesView({
                     </div>
                   </li>
                 );
-              })}
-            </ul>
+              };
+
+              if (filter === 'all') {
+                const humanGroup = filteredCandidates.filter(isHumanReviewCandidate);
+                const manualGroup = filteredCandidates.filter(isPendingManualCandidate);
+                const manualRejectedGroup = filteredCandidates.filter(
+                  (c) => c.manualReviewStatus === 'rejected_in_manual_review'
+                );
+                return (
+                  <div className="divide-y divide-slate-200">
+                    {humanGroup.length > 0 && (
+                      <div>
+                        <div className="px-5 py-2 bg-blue-50/70 border-b border-blue-100 flex items-center justify-between text-[11px] font-semibold text-blue-900">
+                          <span>Human Review Queue ({humanGroup.length})</span>
+                          <button
+                            type="button"
+                            onClick={() => setFilter('human_review')}
+                            className="text-blue-700 hover:underline"
+                          >
+                            Focus queue
+                          </button>
+                        </div>
+                        <ul className="divide-y divide-slate-100">
+                          {humanGroup.map(renderCandidateRow)}
+                        </ul>
+                      </div>
+                    )}
+                    {manualGroup.length > 0 && (
+                      <div>
+                        <div className="px-5 py-2 bg-amber-50/90 border-b border-amber-200 flex items-center justify-between text-[11px] font-semibold text-amber-950">
+                          <span>Manual Review Queue ({manualGroup.length})</span>
+                          <button
+                            type="button"
+                            onClick={() => setFilter('manual_queue')}
+                            className="text-amber-800 hover:underline"
+                          >
+                            Focus queue
+                          </button>
+                        </div>
+                        <ul className="divide-y divide-slate-100">
+                          {manualGroup.map(renderCandidateRow)}
+                        </ul>
+                      </div>
+                    )}
+                    {manualRejectedGroup.length > 0 && (
+                      <div>
+                        <div className="px-5 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                          <span>Rejected in Manual Review ({manualRejectedGroup.length})</span>
+                        </div>
+                        <ul className="divide-y divide-slate-100">
+                          {manualRejectedGroup.map(renderCandidateRow)}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <ul className="divide-y divide-slate-100">
+                  {filteredCandidates.map(renderCandidateRow)}
+                </ul>
+              );
+            })()}
           </section>
 
           {/* Right Column: Full Candidate Evaluation Dossier */}

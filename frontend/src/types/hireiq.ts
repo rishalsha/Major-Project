@@ -95,6 +95,26 @@ export interface WorkflowEdgeRuntime {
   id: string;
   status: EdgeStatus;
   progress: number; // 0 to 100
+  passedCount?: number;
+  totalCount?: number;
+  countLabel?: string;
+}
+
+export interface WorkflowResumeCounts {
+  uploaded?: number;
+  parsed?: number;
+  valid?: number;
+  eligible?: number;
+  bgYes?: number;
+  bgNo?: number;
+  verified?: number;
+  ranked?: number;
+  fairnessPass?: number;
+  flagged?: number;
+  approved?: number;
+  rejected?: number;
+  slotConfirmed?: number;
+  slotNeedsNew?: number;
 }
 
 export interface WorkflowBranchConfig {
@@ -111,6 +131,20 @@ export interface WorkflowLogItem {
   detail: string;
 }
 
+export interface ScheduledSlotItem {
+  candidate_uid: string;
+  candidate_name: string;
+  candidate_email?: string;
+  interview_date: string;
+  interview_time: string;
+  duration_minutes?: number;
+  panel_name?: string;
+  meeting_link?: string;
+  calendar_source?: string;
+  slot_id?: string;
+  status?: string;
+}
+
 export interface WorkflowRunState {
   jobId: string;
   stepCount: number;
@@ -118,10 +152,13 @@ export interface WorkflowRunState {
   speedMultiplier: 1 | 2 | 4;
   phase1Complete: boolean;
   awaitingRecruiterDecision: boolean;
+  awaitingSlotConfirmation?: boolean;
+  proposedSlotsList?: ScheduledSlotItem[];
   lastDecisionBranch: 'approve' | 'reject' | null;
   lastDecidedCandidateName: string | null;
   rescheduleLoopCompleted: boolean;
   completed: boolean;
+  resumeCounts?: WorkflowResumeCounts;
   branchConfig: WorkflowBranchConfig;
   nodes: Record<WorkflowNodeId, WorkflowNodeRuntime>;
   edges: Record<string, WorkflowEdgeRuntime>;
@@ -204,6 +241,11 @@ export interface Candidate {
   overallScore: number; // 0-100
   rank: number;
   fairnessStatus: 'pass' | 'flagged_manual_review';
+  manualReviewStatus?:
+    | 'none'
+    | 'pending_manual_review'
+    | 'approved_for_human_review'
+    | 'rejected_in_manual_review';
   fairnessNote: string;
   verificationStatus: 'verified' | 'not_required' | 'clarification_needed';
   verificationSummary: string;
@@ -236,6 +278,8 @@ export interface JobPosting {
   employmentType: string;
   createdAt: string;
   status: 'screening' | 'awaiting_review' | 'completed';
+  backendStatus?: string;
+  icalUrl?: string;
   description: string;
   uploadedResumesCount: number;
   validResumesCount: number;
@@ -255,6 +299,7 @@ export interface DispatchedEmail {
   body: string;
   scheduledSlot?: string;
   sentAt: string;
+  deliveryStatus?: string;
 }
 
 export interface AuditLogEntry {

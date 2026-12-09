@@ -2,12 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BackendUser,
   checkBackendHealth,
+  confirmWorkflowSlots,
   fetchCurrentUser,
   fetchDashboardBootstrap,
   getStoredToken,
+  pollCandidateImapReplies,
   setStoredToken,
   startBackendWorkflowAsync,
   submitBatchDecisions,
+  submitInboundCandidateReply,
+  submitManualReviewDecisions,
   subscribeWorkflowEvents,
 } from './api/hireiqApi';
 import { mapBootstrapToFrontendState } from './api/mappers';
@@ -33,9 +37,40 @@ import {
   JobPosting,
   LiveBackgroundEvent,
   NavSection,
+  ScheduledSlotItem,
   UploadedResumeFile,
+  WorkflowNodeId,
   WorkflowRunState,
 } from './types/hireiq';
+
+const STORAGE_SECTION_KEY = 'hireiq_active_section';
+const STORAGE_JOB_KEY = 'hireiq_active_job_id';
+
+function readStoredSection(): NavSection {
+  try {
+    const raw = window.sessionStorage.getItem(STORAGE_SECTION_KEY);
+    if (
+      raw === 'dashboard' ||
+      raw === 'jobs' ||
+      raw === 'workflow' ||
+      raw === 'candidates' ||
+      raw === 'audit'
+    ) {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'dashboard';
+}
+
+function readStoredJobId(): string {
+  try {
+    return window.sessionStorage.getItem(STORAGE_JOB_KEY) || '';
+  } catch {
+    return '';
+  }
+}
 
 function formatNowStamp(): string {
   const now = new Date();
@@ -48,7 +83,7 @@ function formatNowStamp(): string {
 }
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const [activeSection, setActiveSection] = useState<NavSection>(() => readStoredSection());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [jobs, setJobs] = useState<JobPosting[]>([]);
@@ -56,8 +91,11 @@ export default function App() {
   const [emails, setEmails] = useState<DispatchedEmail[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
-  const [activeJobId, setActiveJobId] = useState<string>('');
+  const [activeJobId, setActiveJobId] = useState<string>(() => readStoredJobId());
   const [focusedCandidateId, setFocusedCandidateId] = useState<string | null>(null);
+  const [candidateQueueFilter, setCandidateQueueFilter] = useState<
+    'human_review' | 'manual_queue' | 'all' | null
+  >(null);
 
   const [newRunOpen, setNewRunOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -82,9 +120,24 @@ export default function App() {
     >
   >({});
   const [isSubmittingDecision, setIsSubmittingDecision] = useState(false);
-  const [liveBgEvents, setLiveBgEvents] = useState<LiveBackgroundEvent[]>([]);
-  const [isLiveStreaming, setIsLiveStreaming] = useState(false);
-  const sseCleanupRef = useRef<(() => void) | null>(null);
+  const [isResolvingManualReview, setIsResolvingManualReview] = useState(false);
+  const [isSubmittingSlots, setIsSubmittingSlots] = useState(false);
+  const [liveBgEventsByJob, setLiveBgEventsByJob] = useState<
+    Record<string, LiveBackgroundEvent[]>
+  >({});
+  const [streamingJobIds, setStreamingJobIds] = useState<Record<string, boolean>>({});
+  const [pinnedNodeByJob, setPinnedNodeByJob] = useState<
+    Record<string, WorkflowNodeId | null>
+  >({});
+  const [autoPoppedReviewByJob, setAutoPoppedReviewByJob] = useState<Record<string, boolean>>({});
+
+  const sseCleanupsRef = useRef<Record<string, () => void>>({});
+  const streamingJobIdsRef = useRef<Record<string, boolean>>({});
+  const activeJobIdRef = useRef<string>(activeJobId);
+  const jobsRef = useRef<JobPosting[]>(jobs);
+  const workflowsRef = useRef<Record<string, WorkflowRunState>>({});
+  const pendingDraftIdsRef = useRef<Set<string>>(new Set());
+
   const [batchDraft, setBatchDraft] = useState<{
     approvedIds: string[];
     rejectedIds: string[];
@@ -92,24 +145,226 @@ export default function App() {
 
   const [workflowsByJob, setWorkflowsByJob] = useState<Record<string, WorkflowRunState>>({});
 
+  useEffect(() => {
+    activeJobIdRef.current = activeJobId;
+    try {
+      if (activeJobId) {
+        window.sessionStorage.setItem(STORAGE_JOB_KEY, activeJobId);
+      } else {
+        window.sessionStorage.removeItem(STORAGE_JOB_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeJobId]);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(STORAGE_SECTION_KEY, activeSection);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    streamingJobIdsRef.current = streamingJobIds;
+  }, [streamingJobIds]);
+
+  useEffect(() => {
+    jobsRef.current = jobs;
+  }, [jobs]);
+
+  useEffect(() => {
+    workflowsRef.current = workflowsByJob;
+  }, [workflowsByJob]);
+
+  useEffect(() => {
+    pendingDraftIdsRef.current = new Set(Object.keys(pendingRunDrafts));
+  }, [pendingRunDrafts]);
+
+  const hydrateFromBackendRef = useRef<(preferJobId?: string) => Promise<void>>(async () => {});
+
+  const attachWorkflowStream = useCallback(
+    (runId: string, options?: { skipHistory?: boolean }) => {
+      if (!runId || sseCleanupsRef.current[runId]) return;
+
+    setStreamingJobIds((prev) => ({ ...prev, [runId]: true }));
+    streamingJobIdsRef.current = { ...streamingJobIdsRef.current, [runId]: true };
+
+    const eventQueue: any[] = [];
+    let statusReceived = false;
+    let disposed = false;
+    let tickStep = 0;
+
+    const drainTimer = window.setInterval(() => {
+      if (disposed) return;
+      tickStep += 1;
+
+      const nextEvt = eventQueue.length > 0 && tickStep % 2 === 0 ? eventQueue.shift() : null;
+      if (nextEvt) {
+        setWorkflowsByJob((prev) => {
+          const curr = prev[runId];
+          if (!curr) return prev;
+          return {
+            ...prev,
+            [runId]: applyLiveWorkflowEvent(advanceLiveFlowTick(curr), nextEvt),
+          };
+        });
+      } else {
+        setWorkflowsByJob((prev) => {
+          const curr = prev[runId];
+          if (!curr) return prev;
+          const next = advanceLiveFlowTick(curr);
+          return next === curr ? prev : { ...prev, [runId]: next };
+        });
+      }
+
+      if (statusReceived && eventQueue.length === 0) {
+        window.clearInterval(drainTimer);
+        window.setTimeout(async () => {
+          if (disposed) return;
+          delete sseCleanupsRef.current[runId];
+          setStreamingJobIds((prev) => {
+            const next = { ...prev };
+            delete next[runId];
+            return next;
+          });
+          streamingJobIdsRef.current = { ...streamingJobIdsRef.current, [runId]: false };
+          try {
+            await hydrateFromBackendRef.current();
+          } catch {
+            // ignore refresh errors
+          }
+        }, 180);
+      }
+    }, 80);
+
+    const LIVE_PROGRESS_EVENTS = new Set([
+      'candidate_screened',
+      'candidate_ranked',
+      'candidate_verification_started',
+      'candidate_verification_completed',
+      'scraping_source_started',
+      'scraping_source_completed',
+      'scraping_source_failed',
+    ]);
+
+    const unsub = subscribeWorkflowEvents(
+      runId,
+      {
+        onEvent: (evt) => {
+        if (LIVE_PROGRESS_EVENTS.has(String(evt.event_type || ''))) {
+          setWorkflowsByJob((prev) => {
+            const curr = prev[runId];
+            if (!curr) return prev;
+            return {
+              ...prev,
+              [runId]: applyLiveWorkflowEvent(curr, evt),
+            };
+          });
+        } else {
+          eventQueue.push(evt);
+        }
+        if (evt.stage === 'background_verification') {
+          setLiveBgEventsByJob((prev) => ({
+            ...prev,
+            [runId]: [
+              {
+                id: `bg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                timestamp: evt.timestamp || formatNowStamp(),
+                eventType: evt.event_type || 'progress',
+                candidateUid: evt.candidate_uid,
+                sourceType: evt.source_type,
+                url: evt.url,
+                status: evt.status,
+                httpStatus: evt.http_status,
+                summary:
+                  evt.summary ||
+                  (evt.event_type === 'scraping_source_started'
+                    ? `Fetching ${evt.source_type || 'profile'}...`
+                    : evt.event_type === 'candidate_verification_started'
+                      ? `Inspecting candidate ${evt.candidate_uid}`
+                      : evt.event_type === 'candidate_verification_completed'
+                        ? `Verified score: ${evt.verification_score}/10`
+                        : undefined),
+                matchedSkills: evt.matched_skills,
+                verificationScore: evt.verification_score,
+              },
+              ...(prev[runId] ?? []),
+            ],
+          }));
+        }
+      },
+      onStatus: () => {
+        statusReceived = true;
+      },
+      onError: () => {
+        statusReceived = true;
+      },
+    },
+    options
+    );
+
+    sseCleanupsRef.current[runId] = () => {
+      disposed = true;
+      window.clearInterval(drainTimer);
+      unsub();
+    };
+  }, []);
+
   const hydrateFromBackend = useCallback(async (preferJobId?: string) => {
     const bootstrap = await fetchDashboardBootstrap();
     const mapped = mapBootstrapToFrontendState(bootstrap);
-    setJobs(mapped.jobs);
+
+    const stagedDraftIds = pendingDraftIdsRef.current;
+    const preservedDraftJobs = jobsRef.current.filter((j) => stagedDraftIds.has(j.id));
+    const mergedJobs = [
+      ...preservedDraftJobs,
+      ...mapped.jobs.filter((j) => !stagedDraftIds.has(j.id)),
+    ];
+
+    setJobs(mergedJobs);
     setCandidates(mapped.candidates);
     setEmails(mapped.emails);
     setAuditLogs(mapped.auditLogs);
-    setWorkflowsByJob(mapped.workflowsByJob);
-    if (mapped.jobs.length > 0) {
-      setActiveJobId(
-        preferJobId && mapped.jobs.some((j) => j.id === preferJobId)
+    setWorkflowsByJob((prev) => {
+      const next: Record<string, WorkflowRunState> = { ...mapped.workflowsByJob };
+      for (const draftId of stagedDraftIds) {
+        if (prev[draftId]) {
+          next[draftId] = prev[draftId];
+        }
+      }
+      for (const [id, isStreaming] of Object.entries(streamingJobIdsRef.current)) {
+        if (isStreaming && prev[id]) {
+          next[id] = prev[id];
+        }
+      }
+      return next;
+    });
+
+    if (mergedJobs.length > 0) {
+      const currentSelected = activeJobIdRef.current;
+      const nextJobId =
+        preferJobId && mergedJobs.some((j) => j.id === preferJobId)
           ? preferJobId
-          : mapped.jobs[0].id
-      );
+          : currentSelected && mergedJobs.some((j) => j.id === currentSelected)
+            ? currentSelected
+            : mergedJobs[0].id;
+      setActiveJobId(nextJobId);
     } else {
       setActiveJobId('');
     }
-  }, []);
+
+    for (const j of mapped.jobs) {
+      if (j.status === 'screening' && j.runId && !sseCleanupsRef.current[j.runId]) {
+        attachWorkflowStream(j.runId);
+      }
+    }
+  }, [attachWorkflowStream]);
+
+  useEffect(() => {
+    hydrateFromBackendRef.current = hydrateFromBackend;
+  }, [hydrateFromBackend]);
 
   useEffect(() => {
     let cancelled = false;
@@ -147,17 +402,19 @@ export default function App() {
     })();
     return () => {
       cancelled = true;
-      if (sseCleanupRef.current) {
-        sseCleanupRef.current();
+      for (const cleanup of Object.values(sseCleanupsRef.current)) {
+        cleanup();
       }
+      sseCleanupsRef.current = {};
     };
   }, [hydrateFromBackend]);
 
   const handleLogout = () => {
-    if (sseCleanupRef.current) {
-      sseCleanupRef.current();
-      sseCleanupRef.current = null;
+    for (const cleanup of Object.values(sseCleanupsRef.current)) {
+      cleanup();
     }
+    sseCleanupsRef.current = {};
+    setStreamingJobIds({});
     setStoredToken(null);
     setCurrentUser(null);
     setJobs([]);
@@ -165,7 +422,10 @@ export default function App() {
     setEmails([]);
     setAuditLogs([]);
     setWorkflowsByJob({});
-    setLiveBgEvents([]);
+    setLiveBgEventsByJob({});
+    setPendingRunDrafts({});
+    setPinnedNodeByJob({});
+    setAutoPoppedReviewByJob({});
     setActiveJobId('');
     setAuthModalOpen(true);
   };
@@ -257,7 +517,6 @@ export default function App() {
     setJobs((prev) => [draftJob, ...prev]);
     setWorkflowsByJob((prev) => ({ ...prev, [draftId]: initialIdleState }));
     setLaunchError(null);
-    setLiveBgEvents([]);
     setActiveJobId(draftId);
     setActiveSection('workflow');
   };
@@ -276,11 +535,6 @@ export default function App() {
 
     setLaunchError(null);
     setIsLaunchingRun(true);
-    setLiveBgEvents([]);
-    if (sseCleanupRef.current) {
-      sseCleanupRef.current();
-      sseCleanupRef.current = null;
-    }
 
     try {
       const started = await startBackendWorkflowAsync({
@@ -317,11 +571,14 @@ export default function App() {
       };
 
       const initialLiveState = applyLiveWorkflowEvent(
-        createInitialWorkflowState(
-          started.run_id,
-          { verificationNeeded: true, qualityGateFlagged: false, slotRequiresReschedule: false },
-          false
-        ),
+        {
+          ...createInitialWorkflowState(
+            started.run_id,
+            { verificationNeeded: true, qualityGateFlagged: false, slotRequiresReschedule: false },
+            false
+          ),
+          resumeCounts: { uploaded: payload.files.filter((f) => f.valid).length || payload.rawFiles.length },
+        },
         { node_id: 'orchestrator', event_type: 'node_started' }
       );
 
@@ -337,96 +594,10 @@ export default function App() {
         next[started.run_id] = initialLiveState;
         return next;
       });
+      setLiveBgEventsByJob((prev) => ({ ...prev, [started.run_id]: [] }));
       setActiveJobId(started.run_id);
       setActiveSection('workflow');
-      setIsLiveStreaming(true);
-
-      const eventQueue: any[] = [];
-      let statusReceived = false;
-      let disposed = false;
-      let tickStep = 0;
-
-      const drainTimer = window.setInterval(async () => {
-        if (disposed) return;
-        tickStep += 1;
-
-        // Apply one queued real backend SSE event every 2 ticks (~160ms) so fast steps propagate visibly
-        const nextEvt = eventQueue.length > 0 && tickStep % 2 === 0 ? eventQueue.shift() : null;
-        if (nextEvt) {
-          setWorkflowsByJob((prev) => {
-            const curr = prev[started.run_id];
-            if (!curr) return prev;
-            return {
-              ...prev,
-              [started.run_id]: applyLiveWorkflowEvent(advanceLiveFlowTick(curr), nextEvt),
-            };
-          });
-        } else {
-          setWorkflowsByJob((prev) => {
-            const curr = prev[started.run_id];
-            if (!curr) return prev;
-            const next = advanceLiveFlowTick(curr);
-            return next === curr ? prev : { ...prev, [started.run_id]: next };
-          });
-        }
-
-        if (statusReceived && eventQueue.length === 0) {
-          window.clearInterval(drainTimer);
-          window.setTimeout(async () => {
-            if (disposed) return;
-            setIsLiveStreaming(false);
-            try {
-              await hydrateFromBackend(started.run_id);
-            } catch {
-              // ignore refresh errors
-            }
-          }, 180);
-        }
-      }, 80);
-
-      const unsub = subscribeWorkflowEvents(started.run_id, {
-        onEvent: (evt) => {
-          eventQueue.push(evt);
-          if (evt.stage === 'background_verification') {
-            setLiveBgEvents((prev) => [
-              {
-                id: `bg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                timestamp: evt.timestamp || formatNowStamp(),
-                eventType: evt.event_type || 'progress',
-                candidateUid: evt.candidate_uid,
-                sourceType: evt.source_type,
-                url: evt.url,
-                status: evt.status,
-                httpStatus: evt.http_status,
-                summary:
-                  evt.summary ||
-                  (evt.event_type === 'scraping_source_started'
-                    ? `Fetching ${evt.source_type || 'profile'}...`
-                    : evt.event_type === 'candidate_verification_started'
-                      ? `Inspecting candidate ${evt.candidate_uid}`
-                      : evt.event_type === 'candidate_verification_completed'
-                        ? `Verified score: ${evt.verification_score}/10`
-                        : undefined),
-                matchedSkills: evt.matched_skills,
-                verificationScore: evt.verification_score,
-              },
-              ...prev,
-            ]);
-          }
-        },
-        onStatus: () => {
-          statusReceived = true;
-        },
-        onError: () => {
-          statusReceived = true;
-        },
-      });
-
-      sseCleanupRef.current = () => {
-        disposed = true;
-        window.clearInterval(drainTimer);
-        unsub();
-      };
+      attachWorkflowStream(started.run_id);
     } catch (err: any) {
       setLaunchError(err?.message || 'Failed to launch hiring workflow.');
     } finally {
@@ -465,20 +636,171 @@ export default function App() {
     if (decisions.length === 0) return;
 
     setIsSubmittingDecision(true);
+    attachWorkflowStream(job.runId, { skipHistory: true });
     try {
       await submitBatchDecisions({
         runId: job.runId,
         decisions,
-        autoConfirmSlots: true,
+        autoConfirmSlots: payload.autoConfirmSlots,
+        background: true,
       });
-      await hydrateFromBackend(job.id);
       setBatchDraft(null);
+
       if (payload.navigateToWorkflow) {
         setActiveJobId(job.id);
         setActiveSection('workflow');
       }
+    } catch (err) {
+      sseCleanupsRef.current[job.runId]?.();
+      delete sseCleanupsRef.current[job.runId];
+      setStreamingJobIds((prev) => {
+        const next = { ...prev };
+        delete next[job.runId as string];
+        return next;
+      });
+      streamingJobIdsRef.current = { ...streamingJobIdsRef.current, [job.runId]: false };
+      throw err;
     } finally {
       setIsSubmittingDecision(false);
+    }
+  };
+
+  const handleConfirmSlots = async (slots: ScheduledSlotItem[]) => {
+    const job = activeJob;
+    if (!job?.runId) return;
+    setIsSubmittingSlots(true);
+    attachWorkflowStream(job.runId, { skipHistory: true });
+    try {
+      await confirmWorkflowSlots({
+        runId: job.runId,
+        action: 'confirm',
+        manualSlots: slots,
+        background: true,
+      });
+    } catch (err) {
+      sseCleanupsRef.current[job.runId]?.();
+      delete sseCleanupsRef.current[job.runId];
+      setStreamingJobIds((prev) => {
+        const next = { ...prev };
+        delete next[job.runId as string];
+        return next;
+      });
+      streamingJobIdsRef.current = { ...streamingJobIdsRef.current, [job.runId]: false };
+      throw err;
+    } finally {
+      setIsSubmittingSlots(false);
+    }
+  };
+
+  const handleRequestNewAvailability = async (payload: {
+    newIcalUrl?: string;
+    manualSlots?: ScheduledSlotItem[];
+  }) => {
+    const job = activeJob;
+    if (!job?.runId) return;
+    setIsSubmittingSlots(true);
+    attachWorkflowStream(job.runId, { skipHistory: true });
+    try {
+      await confirmWorkflowSlots({
+        runId: job.runId,
+        action: 'request_new_availability',
+        newIcalUrl: payload.newIcalUrl,
+        manualSlots: payload.manualSlots,
+        background: true,
+      });
+    } catch (err) {
+      sseCleanupsRef.current[job.runId]?.();
+      delete sseCleanupsRef.current[job.runId];
+      setStreamingJobIds((prev) => {
+        const next = { ...prev };
+        delete next[job.runId as string];
+        return next;
+      });
+      streamingJobIdsRef.current = { ...streamingJobIdsRef.current, [job.runId]: false };
+      throw err;
+    } finally {
+      setIsSubmittingSlots(false);
+    }
+  };
+
+  const handleInboundReply = async (payload: {
+    candidateEmail: string;
+    subject: string;
+    body: string;
+  }) => {
+    const job = activeJob;
+    if (!job?.runId) return;
+    const res = await submitInboundCandidateReply({
+      runId: job.runId,
+      candidateEmail: payload.candidateEmail,
+      subject: payload.subject,
+      body: payload.body,
+    });
+    await hydrateFromBackend(job.id);
+    return res;
+  };
+
+  const handlePollImapReplies = async () => {
+    const job = activeJob;
+    if (!job?.runId) return;
+    const res = await pollCandidateImapReplies(job.runId);
+    await hydrateFromBackend(job.id);
+    return res;
+  };
+
+  const handleReturnToRecruiter = async () => {
+    const job = activeJob;
+    if (!job?.runId) return;
+    setIsSubmittingSlots(true);
+    try {
+      await confirmWorkflowSlots({
+        runId: job.runId,
+        action: 'return_to_recruiter',
+      });
+      await hydrateFromBackend(job.id);
+    } finally {
+      setIsSubmittingSlots(false);
+    }
+  };
+
+  const handleProceedManualReview = async (approvedIds: string[], rejectedIds: string[]) => {
+    const job = activeJob;
+    if (!job?.runId) {
+      throw new Error('Missing backend run ID for this job.');
+    }
+
+    const candidateById = new Map(activeJobCandidates.map((c) => [c.id, c]));
+    const items = [
+      ...approvedIds
+        .map((id) => candidateById.get(id))
+        .filter((c): c is Candidate => Boolean(c?.candidateUid))
+        .map((c) => ({
+          candidate_uid: c.candidateUid as string,
+          action: 'APPROVE' as const,
+        })),
+      ...rejectedIds
+        .map((id) => candidateById.get(id))
+        .filter((c): c is Candidate => Boolean(c?.candidateUid))
+        .map((c) => ({
+          candidate_uid: c.candidateUid as string,
+          action: 'REJECT' as const,
+        })),
+    ];
+
+    if (items.length === 0) return;
+
+    setIsResolvingManualReview(true);
+    try {
+      await submitManualReviewDecisions({
+        runId: job.runId,
+        items,
+      });
+      await hydrateFromBackend(job.id);
+      if (approvedIds.length > 0) {
+        setCandidateQueueFilter('human_review');
+      }
+    } finally {
+      setIsResolvingManualReview(false);
     }
   };
 
@@ -510,6 +832,13 @@ export default function App() {
     </div>
   );
 
+  const handleSelectSection = (section: NavSection) => {
+    if (section === 'candidates') {
+      setCandidateQueueFilter(null);
+    }
+    setActiveSection(section);
+  };
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-100 text-slate-700 flex items-center justify-center p-4">
@@ -540,7 +869,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
       <Sidebar
         activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        onSelectSection={handleSelectSection}
         jobs={jobs}
         activeJobId={activeJob?.id ?? ''}
         onSelectJob={(jobId) => {
@@ -558,6 +887,19 @@ export default function App() {
           activeJob={activeJob}
           backendHealthy={backendHealthy}
           currentUser={currentUser}
+          liveStreamingJobTitle={
+            (() => {
+              const runningJob = jobs.find((j) => streamingJobIds[j.id]);
+              return runningJob ? runningJob.title : null;
+            })()
+          }
+          onOpenLiveWorkflow={() => {
+            const runningJob = jobs.find((j) => streamingJobIds[j.id]);
+            if (runningJob) {
+              setActiveJobId(runningJob.id);
+              setActiveSection('workflow');
+            }
+          }}
           onOpenAuth={() => setAuthModalOpen(true)}
           onLogout={handleLogout}
           onOpenNewRun={handleOpenNewRun}
@@ -573,14 +915,20 @@ export default function App() {
               auditLogs={auditLogs}
               activeJob={activeJob}
               activeWorkflow={activeWorkflow}
-              onNavigate={setActiveSection}
+              onNavigate={handleSelectSection}
               onOpenJobWorkflow={(jobId) => {
                 setActiveJobId(jobId);
                 setActiveSection('workflow');
               }}
               onInspectCandidate={(jobId, candidateId) => {
+                const target = candidates.find((c) => c.id === candidateId);
                 setActiveJobId(jobId);
                 setFocusedCandidateId(candidateId);
+                setCandidateQueueFilter(
+                  target?.manualReviewStatus === 'pending_manual_review'
+                    ? 'manual_queue'
+                    : 'human_review'
+                );
                 setActiveSection('candidates');
               }}
             />
@@ -598,6 +946,7 @@ export default function App() {
               onOpenCandidates={(jobId) => {
                 setActiveJobId(jobId);
                 setFocusedCandidateId(null);
+                setCandidateQueueFilter(null);
                 setActiveSection('candidates');
               }}
               onOpenNewRun={handleOpenNewRun}
@@ -610,13 +959,38 @@ export default function App() {
                 job={activeJob}
                 candidates={activeJobCandidates}
                 workflow={activeWorkflow}
-                liveBgEvents={liveBgEvents}
-                isLiveStreaming={isLiveStreaming}
+                auditLogs={auditLogs.filter(
+                  (l) =>
+                    l.jobId === activeJob.id ||
+                    (activeJob.runId && l.jobId === activeJob.runId) ||
+                    (activeJob.backendSessionId &&
+                      l.jobId === `session-${activeJob.backendSessionId}`)
+                )}
+                liveBgEvents={liveBgEventsByJob[activeJob.id] ?? []}
+                isLiveStreaming={Boolean(streamingJobIds[activeJob.id])}
                 canStartRun={Boolean(pendingRunDrafts[activeJob.id])}
                 isStartingRun={isLaunchingRun}
+                isSubmittingSlots={isSubmittingSlots}
                 startError={launchError}
+                pinnedNodeId={pinnedNodeByJob[activeJob.id] ?? null}
+                onPinNode={(nodeId) =>
+                  setPinnedNodeByJob((prev) => ({ ...prev, [activeJob.id]: nodeId }))
+                }
+                hasAutoPoppedReview={Boolean(autoPoppedReviewByJob[activeJob.id])}
+                onMarkAutoPoppedReview={(jobId, popped) =>
+                  setAutoPoppedReviewByJob((prev) => ({ ...prev, [jobId]: popped }))
+                }
                 onStartRun={() => handleStartStagedRun(activeJob.id)}
-                onGoToCandidates={() => setActiveSection('candidates')}
+                onConfirmSlots={handleConfirmSlots}
+                onRequestNewAvailability={handleRequestNewAvailability}
+                onReturnToRecruiter={handleReturnToRecruiter}
+                onPollImapReplies={handlePollImapReplies}
+                onSubmitInboundReply={handleInboundReply}
+                onGoToCandidates={(queue) => {
+                  setFocusedCandidateId(null);
+                  setCandidateQueueFilter(queue ?? null);
+                  setActiveSection('candidates');
+                }}
               />
             ) : (
               renderEmptyPipelinePrompt(
@@ -632,9 +1006,12 @@ export default function App() {
                 candidates={activeJobCandidates}
                 emails={emails}
                 initialSelectedCandidateId={focusedCandidateId}
+                initialQueue={candidateQueueFilter}
+                isResolvingManualReview={isResolvingManualReview}
                 onProceedBatchDecisions={(approvedIds, rejectedIds) =>
                   setBatchDraft({ approvedIds, rejectedIds })
                 }
+                onProceedManualReview={handleProceedManualReview}
                 onViewWorkflow={() => setActiveSection('workflow')}
               />
             ) : (

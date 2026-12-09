@@ -2,7 +2,7 @@ import asyncio
 import os
 import json
 import re
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Callable
 from src.utils.file_parser import ResumeParser
 from src.utils.llm_helper import LLMHelper
 
@@ -283,21 +283,41 @@ class ResumeScreeningAgent:
         jd_analysis: Dict[str, Any],
         job_description: str,
         max_concurrency: int = 5,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
         2. Resume Screening Agent (Concurrent Async)
         Screens anonymized resumes concurrently with bounded Gemini concurrency.
         """
         semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        total = len(anonymized_candidates)
+        completed_count = 0
+        eligible_so_far = 0
 
         async def _worker(cand: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal completed_count, eligible_so_far
             async with semaphore:
-                return await asyncio.to_thread(
+                res = await asyncio.to_thread(
                     self._screen_single_anonymized_candidate,
                     cand,
                     jd_analysis,
                     job_description,
                 )
+            completed_count += 1
+            if res.get("eligible"):
+                eligible_so_far += 1
+            if on_progress:
+                on_progress({
+                    "stage": "screening",
+                    "event_type": "candidate_screened",
+                    "node_id": "resume_screening",
+                    "candidate_uid": cand.get("candidate_uid"),
+                    "completed": completed_count,
+                    "total": total,
+                    "eligible_count": eligible_so_far,
+                    "summary": f"Screened {completed_count}/{total} resumes ({eligible_so_far} eligible)",
+                })
+            return res
 
         results = await asyncio.gather(*(_worker(c) for c in anonymized_candidates))
-        return self._assemble_screening_summary(list(results), len(anonymized_candidates))
+        return self._assemble_screening_summary(list(results), total)

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from dotenv import load_dotenv
 
 from src.utils.llm_helper import get_gemini_client, get_gemini_model, get_gemini_api_key
@@ -150,7 +150,12 @@ class CandidateRankingAgent:
 
         return self._finalize_ranking(ranked_candidates)
 
-    async def rank_candidates_async(self, ranking_input: Dict, max_concurrency: int = 5) -> Optional[Dict]:
+    async def rank_candidates_async(
+        self,
+        ranking_input: Dict,
+        max_concurrency: int = 5,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict]:
         """Rank candidates concurrently by running semantic skill & experience checks in parallel."""
         print("\n🎯 Starting CONCURRENT SEMANTIC Candidate Ranking...")
 
@@ -159,13 +164,16 @@ class CandidateRankingAgent:
             print("❌ No candidates found for ranking.")
             return self._create_empty_ranking_result()
 
-        print(f"📊 Semantically analyzing {len(candidates_data)} candidates concurrently (max_concurrency={max_concurrency})...")
+        total = len(candidates_data)
+        print(f"📊 Semantically analyzing {total} candidates concurrently (max_concurrency={max_concurrency})...")
         semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        completed_count = 0
 
         async def _rank_one(index: int, candidate: Dict) -> Dict:
+            nonlocal completed_count
             uid = candidate.get("candidate_uid") or candidate.get("name", f"CAND-{index:03d}")
             async with semaphore:
-                print(f"   🔍 Analyzing candidate {index}/{len(candidates_data)}: {uid}")
+                print(f"   🔍 Analyzing candidate {index}/{total}: {uid}")
                 semantic_skills_score, semantic_experience_score = await asyncio.gather(
                     asyncio.to_thread(
                         self._semantic_skills_match,
@@ -178,13 +186,25 @@ class CandidateRankingAgent:
                         job_description,
                     ),
                 )
-            return self._build_ranked_candidate(
+            ranked = self._build_ranked_candidate(
                 candidate=candidate,
                 index=index,
                 scoring_weights=scoring_weights,
                 semantic_skills_score=semantic_skills_score,
                 semantic_experience_score=semantic_experience_score,
             )
+            completed_count += 1
+            if on_progress:
+                on_progress({
+                    "stage": "ranking",
+                    "event_type": "candidate_ranked",
+                    "node_id": "candidate_ranking",
+                    "candidate_uid": uid,
+                    "completed": completed_count,
+                    "total": total,
+                    "summary": f"Ranked {completed_count}/{total} candidates",
+                })
+            return ranked
 
         ranked_candidates = list(
             await asyncio.gather(*[_rank_one(i, cand) for i, cand in enumerate(candidates_data, 1)])

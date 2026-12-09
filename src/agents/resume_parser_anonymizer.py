@@ -73,6 +73,35 @@ class ResumeParserAnonymizerAgent:
                 found.append(skill.title() if len(skill) > 3 else skill.upper())
         return found
 
+    @staticmethod
+    def _extract_location(text: str) -> str:
+        """Extract candidate city/region or remote preference from resume header lines."""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        for line in lines[:12]:
+            explicit = re.search(
+                r"(?:location|address|city|based\s+in)\s*[:\-]\s*([A-Za-z0-9\s,.-]{2,50})",
+                line,
+                re.IGNORECASE,
+            )
+            if explicit:
+                val = explicit.group(1).split("|")[0].strip(" ,.-")
+                if val:
+                    return val[:60]
+
+            for part in re.split(r"\s*[|•·]\s*", line):
+                p = part.strip()
+                if not p or "@" in p or "http" in p.lower() or re.search(r"\d{5,}", p):
+                    continue
+                if re.match(r"^(?:remote|hybrid)$", p, re.IGNORECASE):
+                    return p.title()
+                city_match = re.match(
+                    r"^([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*(?:[A-Z]{2}|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?))$",
+                    p,
+                )
+                if city_match:
+                    return city_match.group(1)[:60]
+        return "Not specified"
+
     def _extract_education(self, text: str) -> List[str]:
         matches: List[str] = []
         for line in text.splitlines():
@@ -187,6 +216,7 @@ class ResumeParserAnonymizerAgent:
 
             skills = self._extract_skills(raw_text)
             education = self._extract_education(raw_text)
+            location = self._extract_location(raw_text)
             experience_years = self._extract_experience_years(raw_text)
             experience_highlights = self._extract_experience_highlights(raw_text)
             anonymized_text = self.anonymize_text(raw_text, pii_record, candidate_uid)
@@ -198,6 +228,7 @@ class ResumeParserAnonymizerAgent:
                 "filename": filename,
                 "skills": skills,
                 "education": education,
+                "location": location,
                 "experience_years": experience_years,
                 "experience_highlights": experience_highlights,
                 "anonymized_text": anonymized_text,
@@ -205,6 +236,7 @@ class ResumeParserAnonymizerAgent:
                     "candidate_uid": candidate_uid,
                     "skills": skills,
                     "education": education,
+                    "location": location,
                     "experience_years": experience_years,
                     "experience_highlights": experience_highlights,
                 },

@@ -9,6 +9,7 @@ export interface BatchDecisionConfirmPayload {
   inviteBody?: string;
   rejectSubject?: string;
   rejectBody?: string;
+  autoConfirmSlots: boolean;
   navigateToWorkflow: boolean;
 }
 
@@ -36,6 +37,7 @@ export function BatchDecisionModal({
   const [inviteBody, setInviteBody] = useState('');
   const [rejectSubject, setRejectSubject] = useState('');
   const [rejectBody, setRejectBody] = useState('');
+  const [confirmSlotsInteractively, setConfirmSlotsInteractively] = useState(true);
   const [watchFlowAfter, setWatchFlowAfter] = useState(true);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -79,6 +81,7 @@ export function BatchDecisionModal({
         inviteBody: customizeTemplates && hasApproved ? inviteBody.trim() || undefined : undefined,
         rejectSubject: customizeTemplates && hasRejected ? rejectSubject.trim() || undefined : undefined,
         rejectBody: customizeTemplates && hasRejected ? rejectBody.trim() || undefined : undefined,
+        autoConfirmSlots: hasApproved ? !confirmSlotsInteractively : true,
         navigateToWorkflow: watchFlowAfter,
       });
     } catch (err: any) {
@@ -262,6 +265,18 @@ export function BatchDecisionModal({
             )}
           </div>
 
+          {hasApproved && (
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmSlotsInteractively}
+                onChange={(e) => setConfirmSlotsInteractively(e.target.checked)}
+                className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+              />
+              <span>Review &amp; confirm proposed interview slots at Slot Confirmation gate before sending invites</span>
+            </label>
+          )}
+
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input
               type="checkbox"
@@ -293,12 +308,14 @@ export function BatchDecisionModal({
               <Send className="h-4 w-4" />
               <span>
                 {isSubmitting
-                  ? 'Sending Emails...'
-                  : hasApproved && hasRejected
-                    ? `Proceed · Send ${approvedCandidates.length} Invite & ${rejectedCandidates.length} Rejection Emails`
-                    : hasApproved
-                      ? `Proceed · Send ${approvedCandidates.length} Interview Invites`
-                      : `Proceed · Send ${rejectedCandidates.length} Rejection Emails`}
+                  ? 'Processing...'
+                  : hasApproved && confirmSlotsInteractively
+                    ? `Proceed · Propose Slots for ${approvedCandidates.length} Approved`
+                    : hasApproved && hasRejected
+                      ? `Proceed · Send ${approvedCandidates.length} Invite & ${rejectedCandidates.length} Rejection Emails`
+                      : hasApproved
+                        ? `Proceed · Send ${approvedCandidates.length} Interview Invites`
+                        : `Proceed · Send ${rejectedCandidates.length} Rejection Emails`}
               </span>
             </button>
           </div>

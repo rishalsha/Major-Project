@@ -10,6 +10,7 @@ import {
   draftDecisionEmail,
   getPointAlongWaypoints,
   getSyncBranchProgress,
+  settlePhase2WorkflowState,
   validateResumeUploadBatch,
 } from './workflowEngine';
 
@@ -186,10 +187,15 @@ test('draftDecisionEmail creates tailored invite and rejection drafts and geomet
 
 test('applyLiveWorkflowEvent transitions SSE nodes and flowing edges cleanly', () => {
   let state = createInitialWorkflowState('run-sse-1', undefined, false);
-  state = applyLiveWorkflowEvent(state, { node_id: 'orchestrator', event_type: 'node_completed' });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'orchestrator',
+    event_type: 'node_completed',
+    details: { resume_count: 10 },
+  });
   assert.equal(state.nodes.orchestrator.status, 'completed');
   assert.equal(state.edges.e_orch_jd.status, 'flowing');
   assert.equal(state.edges.e_orch_parse.status, 'flowing');
+  assert.equal(state.edges.e_orch_parse.countLabel, '10/10');
   assert.equal(state.edges.e_orch_valid.status, 'flowing');
 
   state = advanceLiveFlowTick(state);
@@ -199,7 +205,131 @@ test('applyLiveWorkflowEvent transitions SSE nodes and flowing edges cleanly', (
   assert.equal(state.edges.e_orch_jd.status, 'completed');
   assert.equal(state.edges.e_jd_sync.status, 'flowing');
 
-  state = applyLiveWorkflowEvent(state, { node_id: 'human_recruiter_review', event_type: 'node_completed' });
+  state = applyLiveWorkflowEvent(state, {
+    event_type: 'candidate_screened',
+    node_id: 'resume_screening',
+    completed: 5,
+    total: 10,
+    eligible_count: 4,
+    summary: 'Screened 5/10 resumes (4 eligible)',
+  });
+  assert.equal(state.nodes.resume_screening.progress, 50);
+  assert.equal(state.edges.e_screen_vgate.countLabel, '4/10');
+
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'resume_screening',
+    event_type: 'node_completed',
+    details: { total_screened: 10, eligible_count: 7 },
+  });
+  assert.equal(state.edges.e_screen_vgate.countLabel, '7/10');
+
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'human_recruiter_review',
+    event_type: 'node_completed',
+    details: { total_ranked: 7 },
+  });
   assert.equal(state.nodes.human_recruiter_review.status, 'paused_human');
   assert.equal(state.awaitingRecruiterDecision, true);
+
+  const settled = settlePhase2WorkflowState(state, {
+    hasApproved: true,
+    hasRejected: true,
+    approvedCount: 2,
+    rejectedCount: 5,
+  });
+  assert.equal(settled.completed, true);
+  assert.equal(settled.awaitingRecruiterDecision, false);
+  assert.equal(settled.nodes.interview_scheduling.status, 'completed');
+  assert.equal(settled.nodes.communication_agent.status, 'completed');
+  assert.equal(settled.nodes.sqlite_store.status, 'completed');
+  assert.equal(settled.nodes.dashboard_output.status, 'completed');
+  assert.equal(settled.edges.e_rdec_sched.status, 'completed');
+  assert.equal(settled.edges.e_rdec_sched.countLabel, '2/7');
+  assert.equal(settled.edges.e_rdec_comm.status, 'completed');
+  assert.equal(settled.edges.e_rdec_comm.countLabel, '5/7');
+});
+
+test('simultaneous dual-branch split highlights both active paths and exact per-resume edge counts', () => {
+  let state = createInitialWorkflowState('run-split-1', {
+    verificationNeeded: true,
+    qualityGateFlagged: true,
+    slotRequiresReschedule: false,
+  });
+
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'sync_join',
+    event_type: 'node_completed',
+    details: {
+      total: 7,
+      validated_count: 7,
+      verification_needed: true,
+      bg_yes_count: 5,
+      bg_no_count: 2,
+    },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'resume_screening',
+    event_type: 'node_completed',
+    details: { total_screened: 7, eligible_count: 7 },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'background_verification',
+    event_type: 'node_completed',
+    details: {
+      verified_count: 5,
+      total_checked: 5,
+      bg_yes_count: 5,
+      bg_no_count: 2,
+    },
+  });
+
+  assert.notEqual(state.edges.e_vgate_bg.status, 'skipped');
+  assert.notEqual(state.edges.e_vgate_bg.status, 'idle');
+  assert.equal(state.edges.e_vgate_bg.countLabel, '5/7');
+  assert.notEqual(state.edges.e_vgate_rank.status, 'skipped');
+  assert.notEqual(state.edges.e_vgate_rank.status, 'idle');
+  assert.equal(state.edges.e_vgate_rank.countLabel, '2/7');
+  assert.equal(state.edges.e_bg_rank.countLabel, '5/7');
+
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'candidate_ranking',
+    event_type: 'node_completed',
+    details: { total_ranked: 7 },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'fairness_audit',
+    event_type: 'node_completed',
+    details: { flagged_count: 2, passed_count: 5 },
+  });
+
+  assert.notEqual(state.nodes.manual_review_queue.status, 'skipped');
+  assert.notEqual(state.edges.e_qgate_manual.status, 'skipped');
+  assert.notEqual(state.edges.e_qgate_manual.status, 'idle');
+  assert.equal(state.edges.e_qgate_manual.countLabel, '2/7');
+  assert.notEqual(state.edges.e_qgate_human.status, 'skipped');
+  assert.notEqual(state.edges.e_qgate_human.status, 'idle');
+  assert.equal(state.edges.e_qgate_human.countLabel, '5/7');
+  assert.equal(state.edges.e_manual_human.countLabel, '2/7');
+
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'recruiter_decision',
+    event_type: 'node_completed',
+    details: { hasApproved: true, hasRejected: true, approvedCount: 4, rejectedCount: 3 },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'interview_scheduling',
+    event_type: 'node_completed',
+    details: { scheduled_count: 3, needs_new_slot_count: 1 },
+  });
+
+  assert.notEqual(state.edges.e_rdec_sched.status, 'skipped');
+  assert.equal(state.edges.e_rdec_sched.countLabel, '4/7');
+  assert.notEqual(state.edges.e_rdec_comm.status, 'skipped');
+  assert.equal(state.edges.e_rdec_comm.countLabel, '3/7');
+  assert.notEqual(state.edges.e_slot_comm.status, 'skipped');
+  assert.equal(state.edges.e_slot_comm.countLabel, '3/4');
+  assert.notEqual(state.edges.e_slot_req.status, 'skipped');
+  assert.equal(state.edges.e_slot_req.countLabel, '1/4');
+  assert.notEqual(state.edges.e_req_sched.status, 'skipped');
+  assert.equal(state.edges.e_req_sched.countLabel, '1/4');
 });

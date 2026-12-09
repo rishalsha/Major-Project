@@ -142,12 +142,63 @@ class ReviewDecisionRequest(BaseModel):
     reviewer: Optional[str] = None
     incremental: bool = False
     auto_confirm_slots: Optional[bool] = None
+    background: bool = False
+
+
+class ManualReviewItemResolution(BaseModel):
+    candidate_uid: str
+    action: str = Field(..., pattern="^(APPROVE|REJECT)$")
+    notes: str = ""
+
+
+class ManualReviewDecisionRequest(BaseModel):
+    items: List[ManualReviewItemResolution]
+    reviewer: Optional[str] = None
 
 
 class SlotConfirmationRequest(BaseModel):
     action: str = Field(..., pattern="^(confirm|request_new_availability|return_to_recruiter)$")
     new_ical_url: Optional[str] = None
     manual_slots: Optional[List[Dict[str, Any]]] = None
+    background: bool = False
+
+
+class InboundReplyRequest(BaseModel):
+    candidate_email: str
+    subject: str = "Re: Interview Invitation"
+    body: str
+    candidate_uid: Optional[str] = None
+
+
+class SmtpSettingsRequest(BaseModel):
+    sender_email: str
+    sender_name: str = "HireIQ Recruiting Team"
+    smtp_server: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_username: Optional[str] = None
+    smtp_password: Optional[str] = None
+    imap_server: Optional[str] = None
+    imap_port: int = 993
+    use_tls: bool = True
+    test_mode: bool = False
+
+
+class SmtpTestRequest(BaseModel):
+    to_email: str
+
+
+class CalendarSettingsRequest(BaseModel):
+    ical_url: Optional[str] = None
+    google_calendar_id: Optional[str] = None
+    timezone: str = "Asia/Kolkata"
+    interview_duration_minutes: int = 60
+    buffer_minutes: int = 15
+    work_hours_start: str = "09:00"
+    work_hours_end: str = "18:00"
+    allow_fallback_slots: bool = True
+    google_client_id: Optional[str] = None
+    google_client_secret: Optional[str] = None
+    google_refresh_token: Optional[str] = None
 
 
 # ================================================================
@@ -321,7 +372,7 @@ async def parse_jd_file(
 
     analyzer = SemanticJDAnalyzer()
     extracted = analyzer.extract_jd_details(cleaned_raw)
-    analysis = analyzer.analyze_jd_for_pipeline(cleaned_raw)
+    analysis = analyzer.analyze_jd_for_pipeline(cleaned_raw, extracted=extracted)
 
     title = (extracted.get("job_title") or analysis.get("job_title") or "").strip()
     if title.lower() in {"", "position"}:
@@ -560,7 +611,11 @@ def get_workflow_status(run_id: str, current_user: Dict[str, Any] = Depends(get_
 
 
 @app.get("/api/workflows/{run_id}/events")
-async def stream_workflow_events(run_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def stream_workflow_events(
+    run_id: str,
+    skip_history: bool = Query(default=False),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
     record = db.get_workflow_run(run_id)
     if not record:
         raise HTTPException(status_code=404, detail="Workflow run not found")
@@ -570,9 +625,10 @@ async def stream_workflow_events(run_id: str, current_user: Dict[str, Any] = Dep
     async def event_generator():
         queue = subscribe_live_events(run_id)
         try:
-            # Replay buffered live events so client sees earlier scraping steps
-            for past in list(LIVE_EVENT_HISTORY.get(run_id, [])):
-                yield f"data: {json.dumps(past, default=str)}\n\n"
+            if not skip_history:
+                # Replay buffered live events so client sees earlier steps
+                for past in list(LIVE_EVENT_HISTORY.get(run_id, [])):
+                    yield f"data: {json.dumps(past, default=str)}\n\n"
 
             current = db.get_workflow_run(run_id)
             if current and current["status"] in ("awaiting_review", "awaiting_slot_confirmation", "completed", "failed"):
@@ -637,6 +693,43 @@ async def submit_review_decision(
     decisions_payload = [d.model_dump() for d in payload.decisions]
     reviewer = payload.reviewer or current_user["username"]
 
+    if payload.background:
+        db.upsert_workflow_run(
+            run_id=run_id,
+            session_id=record.get("session_id"),
+            user_id=record.get("user_id"),
+            status="running_phase2",
+            current_node="recruiter_decision",
+            state_data=state,
+        )
+
+        async def _bg_review():
+            try:
+                await orchestrator.submit_recruiter_decisions(
+                    run_id=run_id,
+                    decisions=decisions_payload,
+                    reviewer=reviewer,
+                    incremental=payload.incremental,
+                    auto_confirm_slots=payload.auto_confirm_slots,
+                )
+            except Exception as exc:
+                from orchestration import publish_live_event
+
+                publish_live_event(run_id, {
+                    "stage": "communication",
+                    "event_type": "workflow_status",
+                    "status": "failed",
+                    "error": str(exc),
+                })
+
+        asyncio.create_task(_bg_review())
+        return {
+            "run_id": run_id,
+            "session_id": record.get("session_id"),
+            "status": "running_phase2",
+            "streaming": True,
+        }
+
     updated_state = await orchestrator.submit_recruiter_decisions(
         run_id=run_id,
         decisions=decisions_payload,
@@ -655,6 +748,131 @@ async def submit_review_decision(
         "communication_results": updated_state.get("communication_results", {}),
         "state": _sanitize_state_for_api(updated_state),
     }
+
+
+@app.post("/api/workflows/{run_id}/inbound-reply")
+async def process_inbound_candidate_reply(
+    run_id: str,
+    payload: InboundReplyRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+    res = await orchestrator.process_candidate_reply(
+        run_id=run_id,
+        candidate_email=payload.candidate_email,
+        subject=payload.subject,
+        body=payload.body,
+        candidate_uid=payload.candidate_uid,
+    )
+    return {
+        "run_id": run_id,
+        "candidate_uid": res.get("candidate_uid"),
+        "parsed_reply": res.get("parsed_reply"),
+        "status": res.get("status"),
+        "current_step": res.get("current_step"),
+        "scheduled_interviews": res.get("scheduled_interviews", {}),
+    }
+
+
+@app.post("/api/workflows/{run_id}/poll-replies")
+async def poll_candidate_imap_replies(
+    run_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+    return await orchestrator.poll_and_process_candidate_replies(run_id)
+
+
+@app.post("/api/workflows/{run_id}/manual-review-decision")
+async def submit_manual_review_decision(
+    run_id: str,
+    payload: ManualReviewDecisionRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    state = record["state"]
+    orchestrator = _build_orchestrator(state.get("workflow_config"))
+    items_payload = [item.model_dump() for item in payload.items]
+    reviewer = payload.reviewer or current_user["username"]
+
+    updated_state = await orchestrator.resolve_manual_review_decisions(
+        run_id=run_id,
+        items=items_payload,
+        reviewer=reviewer,
+    )
+    return {
+        "run_id": run_id,
+        "session_id": updated_state.get("session_id"),
+        "status": updated_state.get("status"),
+        "current_step": updated_state.get("current_step"),
+        "requires_frontend_action": updated_state.get("requires_frontend_action", False),
+        "frontend_action": updated_state.get("frontend_action", {}),
+        "scheduled_interviews": updated_state.get("scheduled_interviews", {}),
+        "communication_results": updated_state.get("communication_results", {}),
+        "state": _sanitize_state_for_api(updated_state),
+    }
+
+
+@app.post("/api/workflows/{run_id}/inbound-reply")
+async def process_inbound_candidate_reply(
+    run_id: str,
+    payload: InboundReplyRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+    res = await orchestrator.process_candidate_reply(
+        run_id=run_id,
+        candidate_email=payload.candidate_email,
+        subject=payload.subject,
+        body=payload.body,
+        candidate_uid=payload.candidate_uid,
+    )
+    return {
+        "run_id": run_id,
+        "candidate_uid": res.get("candidate_uid"),
+        "parsed_reply": res.get("parsed_reply"),
+        "status": res.get("status"),
+        "current_step": res.get("current_step"),
+        "scheduled_interviews": res.get("scheduled_interviews", {}),
+    }
+
+
+@app.post("/api/workflows/{run_id}/poll-replies")
+async def poll_candidate_imap_replies(
+    run_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+    return await orchestrator.poll_and_process_candidate_replies(run_id)
 
 
 @app.get("/api/workflows/{run_id}/slots")
@@ -686,6 +904,43 @@ async def confirm_slots(
         raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
 
     orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+
+    if payload.background:
+        db.upsert_workflow_run(
+            run_id=run_id,
+            session_id=record.get("session_id"),
+            user_id=record.get("user_id"),
+            status="running_phase2",
+            current_node="slot_confirmed_gate",
+            state_data=record["state"],
+        )
+
+        async def _bg_slots():
+            try:
+                await orchestrator.submit_slot_confirmation(
+                    run_id=run_id,
+                    action=payload.action,
+                    new_ical_url=payload.new_ical_url,
+                    manual_slots=payload.manual_slots,
+                )
+            except Exception as exc:
+                from orchestration import publish_live_event
+
+                publish_live_event(run_id, {
+                    "stage": "scheduling",
+                    "event_type": "workflow_status",
+                    "status": "failed",
+                    "error": str(exc),
+                })
+
+        asyncio.create_task(_bg_slots())
+        return {
+            "run_id": run_id,
+            "session_id": record.get("session_id"),
+            "status": "running_phase2",
+            "streaming": True,
+        }
+
     updated_state = await orchestrator.submit_slot_confirmation(
         run_id=run_id,
         action=payload.action,
@@ -701,7 +956,53 @@ async def confirm_slots(
         "frontend_action": updated_state.get("frontend_action", {}),
         "scheduled_interviews": updated_state.get("scheduled_interviews", {}),
         "communication_results": updated_state.get("communication_results", {}),
+        "state": _sanitize_state_for_api(updated_state),
     }
+
+
+@app.post("/api/workflows/{run_id}/inbound-reply")
+async def process_inbound_candidate_reply(
+    run_id: str,
+    payload: InboundReplyRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+    res = await orchestrator.process_candidate_reply(
+        run_id=run_id,
+        candidate_email=payload.candidate_email,
+        subject=payload.subject,
+        body=payload.body,
+        candidate_uid=payload.candidate_uid,
+    )
+    return {
+        "run_id": run_id,
+        "candidate_uid": res.get("candidate_uid"),
+        "parsed_reply": res.get("parsed_reply"),
+        "status": res.get("status"),
+        "current_step": res.get("current_step"),
+        "scheduled_interviews": res.get("scheduled_interviews", {}),
+    }
+
+
+@app.post("/api/workflows/{run_id}/poll-replies")
+async def poll_candidate_imap_replies(
+    run_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    record = db.get_workflow_run(run_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
+
+    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
+    return await orchestrator.poll_and_process_candidate_replies(run_id)
 
 
 # ================================================================
@@ -857,3 +1158,181 @@ def download_sample_resume(filename: str, current_user: Dict[str, Any] = Depends
     if not os.path.isfile(target) or safe_name == "job_description.txt":
         raise HTTPException(status_code=404, detail="Sample file not found")
     return FileResponse(target, filename=safe_name)
+
+
+@app.get("/api/settings/smtp")
+def get_smtp_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
+    from src.agents.communication_agent import CommunicationAgent
+
+    agent = CommunicationAgent()
+    cfg = agent.smtp_config
+    has_creds = bool(cfg.get("smtp_username") and cfg.get("smtp_password"))
+    return {
+        "sender_email": cfg.get("sender_email", ""),
+        "sender_name": cfg.get("sender_name", ""),
+        "smtp_server": cfg.get("smtp_server", "smtp.gmail.com"),
+        "smtp_port": int(cfg.get("smtp_port", 587)),
+        "smtp_username": cfg.get("smtp_username", ""),
+        "has_credentials": has_creds,
+        "imap_server": cfg.get("imap_server", ""),
+        "imap_port": int(cfg.get("imap_port", 993)),
+        "use_tls": bool(cfg.get("use_tls", True)),
+        "test_mode": bool(cfg.get("test_mode", False)),
+    }
+
+
+@app.post("/api/settings/smtp")
+def update_smtp_settings(
+    payload: SmtpSettingsRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    cfg_path = os.path.join("config", "smtp_config.json")
+    existing: Dict[str, Any] = {}
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        except Exception:
+            existing = {}
+
+    updated = {
+        "sender_email": payload.sender_email.strip(),
+        "sender_name": payload.sender_name.strip() or "HireIQ Recruiting Team",
+        "smtp_server": payload.smtp_server.strip(),
+        "smtp_port": int(payload.smtp_port),
+        "use_tls": bool(payload.use_tls),
+        "test_mode": bool(payload.test_mode),
+        "smtp_username": (
+            payload.smtp_username.strip()
+            if payload.smtp_username is not None
+            else existing.get("smtp_username", "")
+        ),
+        "smtp_password": (
+            payload.smtp_password
+            if payload.smtp_password
+            else existing.get("smtp_password", "")
+        ),
+        "imap_server": (
+            payload.imap_server.strip()
+            if payload.imap_server is not None
+            else existing.get("imap_server", "")
+        ),
+        "imap_port": int(payload.imap_port),
+    }
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(updated, f, indent=2)
+
+    return {
+        "saved": True,
+        "sender_email": updated["sender_email"],
+        "sender_name": updated["sender_name"],
+        "smtp_server": updated["smtp_server"],
+        "smtp_port": updated["smtp_port"],
+        "smtp_username": updated.get("smtp_username", ""),
+        "has_credentials": bool(updated.get("smtp_username") and updated.get("smtp_password")),
+        "imap_server": updated.get("imap_server", ""),
+        "imap_port": updated["imap_port"],
+        "use_tls": updated["use_tls"],
+        "test_mode": updated["test_mode"],
+    }
+
+
+@app.post("/api/settings/smtp/test")
+async def test_smtp_settings(
+    payload: SmtpTestRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    from src.agents.communication_agent import CommunicationAgent
+
+    agent = CommunicationAgent()
+    res = await agent.send_test_email(to_email=payload.to_email.strip())
+    return {
+        "test_mode": bool(agent.smtp_config.get("test_mode", False)),
+        "emails_sent": res.get("emails_sent", 0),
+        "sent_emails": res.get("sent_emails", []),
+        "failed_emails": res.get("failed_emails", []),
+    }
+
+
+@app.get("/api/settings/calendar")
+def get_calendar_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
+    from src.agents.calendar_scheduling_agent import CalendarSchedulingAgent
+
+    agent = CalendarSchedulingAgent()
+    cfg = agent.calendar_config
+    has_google = bool(
+        (cfg.get("google_client_id") and cfg.get("google_client_secret") and cfg.get("google_refresh_token"))
+        or os.getenv("GOOGLE_CALENDAR_CREDENTIALS_JSON")
+        or os.path.exists(cfg.get("google_credentials_path", "config/google_calendar_credentials.json"))
+    )
+    return {
+        "ical_url": cfg.get("ical_url", ""),
+        "google_calendar_id": cfg.get("google_calendar_id", "primary"),
+        "timezone": cfg.get("timezone", "Asia/Kolkata"),
+        "interview_duration_minutes": int(cfg.get("interview_duration_minutes", 60)),
+        "buffer_minutes": int(cfg.get("buffer_minutes", 15)),
+        "work_hours_start": cfg.get("work_hours_start", "09:00"),
+        "work_hours_end": cfg.get("work_hours_end", "18:00"),
+        "allow_fallback_slots": bool(cfg.get("allow_fallback_slots", True)),
+        "has_google_credentials": has_google,
+    }
+
+
+@app.post("/api/settings/calendar")
+def update_calendar_settings(
+    payload: CalendarSettingsRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    cfg_path = os.path.join("config", "calendar_config.json")
+    existing: Dict[str, Any] = {}
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        except Exception:
+            existing = {}
+
+    updated = {
+        **existing,
+        "timezone": payload.timezone.strip() or "Asia/Kolkata",
+        "interview_duration_minutes": int(payload.interview_duration_minutes),
+        "buffer_minutes": int(payload.buffer_minutes),
+        "work_hours_start": payload.work_hours_start.strip() or "09:00",
+        "work_hours_end": payload.work_hours_end.strip() or "18:00",
+        "allow_fallback_slots": bool(payload.allow_fallback_slots),
+        "ical_url": payload.ical_url.strip() if payload.ical_url is not None else existing.get("ical_url", ""),
+        "google_calendar_id": (
+            payload.google_calendar_id.strip()
+            if payload.google_calendar_id is not None
+            else existing.get("google_calendar_id", "primary")
+        ),
+    }
+    if payload.google_client_id:
+        updated["google_client_id"] = payload.google_client_id.strip()
+    if payload.google_client_secret:
+        updated["google_client_secret"] = payload.google_client_secret.strip()
+    if payload.google_refresh_token:
+        updated["google_refresh_token"] = payload.google_refresh_token.strip()
+
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(updated, f, indent=2)
+
+    has_google = bool(
+        (updated.get("google_client_id") and updated.get("google_client_secret") and updated.get("google_refresh_token"))
+        or os.getenv("GOOGLE_CALENDAR_CREDENTIALS_JSON")
+        or os.path.exists(updated.get("google_credentials_path", "config/google_calendar_credentials.json"))
+    )
+    return {
+        "saved": True,
+        "ical_url": updated.get("ical_url", ""),
+        "google_calendar_id": updated.get("google_calendar_id", "primary"),
+        "timezone": updated["timezone"],
+        "interview_duration_minutes": updated["interview_duration_minutes"],
+        "buffer_minutes": updated["buffer_minutes"],
+        "work_hours_start": updated["work_hours_start"],
+        "work_hours_end": updated["work_hours_end"],
+        "allow_fallback_slots": updated["allow_fallback_slots"],
+        "has_google_credentials": has_google,
+    }

@@ -1031,3 +1031,566 @@ def test_batch_shortlist_approves_multiple_and_rejects_others_via_api(isolated_e
         assert all("{candidate_name}" not in e["body"] for e in invitations + status_emails)
         assert all("{interview_date}" not in e["body"] for e in invitations)
         assert len(dec_body["scheduled_interviews"]["scheduled_interviews"]) == 2
+
+
+def test_ollama_local_provider_routing(monkeypatch):
+    from src.utils import llm_helper
+
+    monkeypatch.delenv("HIREIQ_DISABLE_LLM", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:7b")
+
+    captured = {}
+
+    def fake_post(url, json=None, timeout=None):
+        captured["url"] = url
+        captured["payload"] = json
+
+        class Resp:
+            ok = True
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"message": {"content": '{"eligible": true}'}}
+
+        return Resp()
+
+    monkeypatch.setattr(llm_helper.requests, "post", fake_post)
+    assert llm_helper.get_llm_provider() == "ollama"
+    assert llm_helper.get_gemini_api_key() == "ollama-local"
+    assert llm_helper.get_gemini_model("gemini-3.8-flash") == "qwen2.5:7b"
+
+    client = llm_helper.get_gemini_client()
+    resp = client.chat.completions.create(
+        model="gemini-3.8-flash",
+        messages=[{"role": "user", "content": "Evaluate"}],
+        response_format={"type": "json_object"},
+    )
+    assert resp.choices[0].message.content == '{"eligible": true}'
+    assert captured["url"] == "http://127.0.0.1:11434/api/chat"
+    assert captured["payload"]["model"] == "qwen2.5:7b"
+    assert captured["payload"]["format"] == "json"
+
+
+def test_per_resume_split_bg_routing_and_progress_events(isolated_env, monkeypatch):
+    import orchestration
+    from orchestration import RecruitmentOrchestrator
+
+    events = []
+    orig_publish = orchestration.publish_live_event
+
+    def _capture_event(run_id, event):
+        events.append(event)
+        return orig_publish(run_id, event)
+
+    monkeypatch.setattr(orchestration, "publish_live_event", _capture_event)
+
+    orch = RecruitmentOrchestrator(use_llm=False)
+
+    # 1. Direct unit check of per-resume partition helper
+    candidates = [
+        {"candidate_uid": "u-with-link", "file": "/tmp/with_link.txt"},
+        {"candidate_uid": "u-no-link", "file": "/tmp/no_link.txt"},
+    ]
+    with_links, without_links = orch._partition_bg_candidates(
+        candidates,
+        permitted_sources_by_file={
+            "/tmp/with_link.txt": {"has_permitted_sources": True, "permitted_sources": ["GitHub"]},
+            "/tmp/no_link.txt": {"has_permitted_sources": False, "permitted_sources": []},
+        },
+        user_wants_bg=True,
+    )
+    assert [c["candidate_uid"] for c in with_links] == ["u-with-link"]
+    assert [c["candidate_uid"] for c in without_links] == ["u-no-link"]
+
+    # 2. End-to-end Phase 1 workflow split: 1 resume with GitHub link, 1 without any link
+    with_link_path = isolated_env / "with_link_resume.txt"
+    with_link_path.write_text(
+        "Alice Linked\n"
+        "alice.linked@example.com | 555-111-2222\n"
+        "GitHub: https://github.com/octocat\n"
+        "Summary: Senior Python Engineer with FastAPI and Docker.\n"
+        "Education: B.S. Computer Science\n",
+        encoding="utf-8",
+    )
+    no_link_path = isolated_env / "no_link_resume.txt"
+    no_link_path.write_text(
+        "Bob Offline\n"
+        "bob.offline@example.com | 555-333-4444\n"
+        "Summary: Python Engineer with API and SQL experience.\n"
+        "Education: B.S. Software Engineering\n",
+        encoding="utf-8",
+    )
+
+    async def _fake_verify(
+        screening_output=None,
+        pii_vault=None,
+        permitted_sources_by_file=None,
+        candidates_list=None,
+        on_progress=None,
+        **kwargs,
+    ):
+        return {
+            "status": "completed",
+            "verified_count": len(candidates_list or []),
+            "verified_candidates": [
+                {
+                    "candidate_uid": c["candidate_uid"],
+                    "verification_score": 8.0,
+                    "verification_status": "verified",
+                    "matched_skills": ["Python"],
+                    "source_checks": [{"source_type": "GitHub", "status": "verified"}],
+                }
+                for c in (candidates_list or [])
+            ],
+            "verification_details_by_uid": {
+                c["candidate_uid"]: {
+                    "verification_score": 8.0,
+                    "verification_status": "verified",
+                    "matched_skills": ["Python"],
+                    "source_checks": [{"source_type": "GitHub", "status": "verified"}],
+                }
+                for c in (candidates_list or [])
+            },
+        }
+
+    monkeypatch.setattr(orch.background_agent, "verify_anonymized_candidates", _fake_verify)
+
+    import asyncio
+    state = asyncio.run(
+        orch.start_workflow(
+            user_id=1,
+            session_name="Split BG Route Test",
+            job_description="Senior Python Engineer with GitHub portfolio and FastAPI",
+            resume_paths=[str(with_link_path), str(no_link_path)],
+            workflow_config={"run_background": True},
+        )
+    )
+
+    routing = state["background_results"]["verification_routing"]
+    assert routing["yes_count"] == 1
+    assert routing["no_count"] == 1
+    assert state["background_results"]["verified_count"] == 1
+
+    # Ranking must still include BOTH candidates (the no-link candidate was bypassed, not dropped)
+    ranked = state["ranking_results"]["ranking_report"]["ranked_candidates"]
+    assert len(ranked) == 2
+
+    # Check granular SSE progress events fired
+    ev_types = [e.get("event_type") for e in events]
+    assert "candidate_screened" in ev_types
+    assert "candidate_ranked" in ev_types
+    fairness_done = [
+        e for e in events if e.get("node_id") == "fairness_audit" and e.get("event_type") == "node_completed"
+    ]
+    assert fairness_done
+    assert fairness_done[0]["details"]["passed_count"] + fairness_done[0]["details"]["flagged_count"] == len(ranked)
+
+
+def test_manual_review_resolution_promotes_only_approved_to_human_review(isolated_env):
+    r1, r2 = _write_sample_resumes(isolated_env)
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": "manual_reviewer",
+                "email": "manual_reviewer@hireiq.ai",
+                "company_name": "HireIQ",
+                "password": "securepassword",
+            },
+        )
+        assert reg.status_code == 200
+        token = reg.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        with open(r1, "rb") as f1, open(r2, "rb") as f2:
+            run_res = client.post(
+                "/api/workflows/run",
+                headers=headers,
+                data={
+                    "session_name": "Manual Queue Promotion Test",
+                    "job_description": "Senior Python Engineer with FastAPI, Docker, Kubernetes, and GraphQL experience",
+                    "use_llm": "false",
+                    "run_background": "false",
+                },
+                files=[
+                    ("files", ("alice_resume.txt", f1, "text/plain")),
+                    ("files", ("bob_resume.txt", f2, "text/plain")),
+                ],
+            )
+        assert run_res.status_code == 200
+        run_id = run_res.json()["run_id"]
+        ranked = run_res.json()["state"]["ranking_results"]["ranking_report"]["ranked_candidates"]
+        assert len(ranked) == 2
+        uid1 = ranked[0]["candidate_uid"]
+        uid2 = ranked[1]["candidate_uid"]
+
+        res = client.post(
+            f"/api/workflows/{run_id}/manual-review-decision",
+            headers=headers,
+            json={
+                "items": [
+                    {"candidate_uid": uid1, "action": "APPROVE", "notes": "Verified manually"},
+                    {"candidate_uid": uid2, "action": "REJECT", "notes": "Missing required evidence"},
+                ]
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "awaiting_review"
+        assert body["requires_frontend_action"] is True
+
+        boot = client.get("/api/dashboard/bootstrap", headers=headers)
+        assert boot.status_code == 200
+        sess = boot.json()["sessions"][0]
+        db_cands = {c["candidate_uid"]: c for c in sess["candidates"]}
+        assert db_cands[uid1]["review_status"] == "cleared_for_human_review"
+        assert db_cands[uid1]["recruiter_decision"] is None
+        assert db_cands[uid2]["recruiter_decision"] == "REJECT"
+        assert db_cands[uid2]["review_status"] == "resolved"
+
+
+def test_incremental_slot_confirmation_location_education_and_smtp_settings(isolated_env):
+    r1 = isolated_env / "alice_loc_resume.txt"
+    r1.write_text(
+        "Alice Johnson\n"
+        "Bengaluru, India | alice.johnson@example.com | +1 555-234-5678\n"
+        "Education: B.Tech in Computer Science\n"
+        "Summary: Senior Python Backend Engineer with 5 years experience building FastAPI, SQL, Docker.\n",
+        encoding="utf-8",
+    )
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": "slot_smtp_tester",
+                "email": "slot_smtp@hireiq.ai",
+                "company_name": "HireIQ",
+                "password": "securepassword",
+            },
+        )
+        assert reg.status_code == 200
+        token = reg.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Test SMTP settings get/save/test without leaking password
+        save_res = client.post(
+            "/api/settings/smtp",
+            headers=headers,
+            json={
+                "sender_email": "talent@hireiq.ai",
+                "sender_name": "HireIQ Talent",
+                "smtp_server": "smtp.example.com",
+                "smtp_port": 587,
+                "smtp_username": "talent@hireiq.ai",
+                "smtp_password": "app-secret-password",
+                "use_tls": True,
+                "test_mode": True,
+            },
+        )
+        assert save_res.status_code == 200
+        assert save_res.json()["has_credentials"] is True
+        assert "smtp_password" not in save_res.json()
+
+        get_res = client.get("/api/settings/smtp", headers=headers)
+        assert get_res.status_code == 200
+        assert get_res.json()["sender_email"] == "talent@hireiq.ai"
+        assert "smtp_password" not in get_res.json()
+
+        test_email_res = client.post(
+            "/api/settings/smtp/test",
+            headers=headers,
+            json={"to_email": "candidate@example.com"},
+        )
+        assert test_email_res.status_code == 200
+        assert test_email_res.json()["emails_sent"] == 1
+
+        # 2. Test incremental approval with auto_confirm_slots=False pauses at awaiting_slot_confirmation
+        with open(r1, "rb") as f1:
+            run_res = client.post(
+                "/api/workflows/run",
+                headers=headers,
+                data={
+                    "session_name": "Interactive Slot Gate Test",
+                    "job_description": "Senior Python Engineer with FastAPI, SQL, Docker",
+                    "use_llm": "false",
+                    "run_background": "false",
+                },
+                files=[("files", ("alice_loc_resume.txt", f1, "text/plain"))],
+            )
+        assert run_res.status_code == 200
+        run_id = run_res.json()["run_id"]
+        uid = run_res.json()["state"]["ranking_results"]["ranking_report"]["ranked_candidates"][0]["candidate_uid"]
+
+        dec_res = client.post(
+            f"/api/workflows/{run_id}/review-decision",
+            headers=headers,
+            json={
+                "incremental": True,
+                "auto_confirm_slots": False,
+                "decisions": [{"candidate_uid": uid, "decision": "APPROVE INTERVIEW"}],
+            },
+        )
+        assert dec_res.status_code == 200
+        assert dec_res.json()["status"] == "awaiting_slot_confirmation"
+        slots = dec_res.json()["scheduled_interviews"]["scheduled_interviews"]
+        assert len(slots) == 1
+        assert slots[0]["meeting_link"].startswith("https://meet.jit.si/")
+
+        confirm_res = client.post(
+            f"/api/workflows/{run_id}/confirm-slots",
+            headers=headers,
+            json={"action": "confirm", "manual_slots": slots},
+        )
+        assert confirm_res.status_code == 200
+        assert confirm_res.json()["status"] == "completed"
+
+        boot = client.get("/api/dashboard/bootstrap", headers=headers)
+        assert boot.status_code == 200
+        cand = boot.json()["sessions"][0]["candidates"][0]
+        assert cand["anonymized_profile"]["location"] == "Bengaluru, India"
+        assert any("B.Tech" in e for e in cand["anonymized_profile"]["education"])
+
+
+def test_inbound_reply_calendar_settings_background_phase2_and_llm_fairness(isolated_env, monkeypatch):
+    import asyncio
+    import time
+    from src.agents.fairness_auditor import FairnessAuditAgent
+    from src.agents.calendar_scheduling_agent import CalendarSchedulingAgent
+
+    r1 = isolated_env / "carol_resume.txt"
+    r1.write_text(
+        "Carol Patel\n"
+        "Mumbai, India | carol.patel@example.com | +91 98200 11111\n"
+        "Education: M.Tech in Computer Science\n"
+        "Summary: Senior Python Backend Engineer with 6 years building FastAPI, SQL, Docker systems.\n",
+        encoding="utf-8",
+    )
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": "complete_tester",
+                "email": "complete@hireiq.ai",
+                "company_name": "HireIQ",
+                "password": "securepassword",
+            },
+        )
+        assert reg.status_code == 200
+        token = reg.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Calendar settings GET/POST & strict allow_fallback_slots=False check
+        cal_save = client.post(
+            "/api/settings/calendar",
+            headers=headers,
+            json={
+                "ical_url": "",
+                "google_calendar_id": "primary",
+                "timezone": "Asia/Kolkata",
+                "interview_duration_minutes": 45,
+                "buffer_minutes": 10,
+                "work_hours_start": "09:30",
+                "work_hours_end": "17:30",
+                "allow_fallback_slots": False,
+            },
+        )
+        assert cal_save.status_code == 200
+        assert cal_save.json()["allow_fallback_slots"] is False
+        assert cal_save.json()["interview_duration_minutes"] == 45
+
+        cal_get = client.get("/api/settings/calendar", headers=headers)
+        assert cal_get.status_code == 200
+        assert cal_get.json()["allow_fallback_slots"] is False
+
+        cal_agent = CalendarSchedulingAgent()
+        no_fb = asyncio.run(
+            cal_agent.schedule_interviews(
+                ranking_results={
+                    "ranking_report": {
+                        "ranked_candidates": [
+                            {
+                                "candidate_uid": "u1",
+                                "name": "Carol",
+                                "email": "carol.patel@example.com",
+                                "rank": 1,
+                            }
+                        ]
+                    }
+                },
+                calendar_url=None,
+            )
+        )
+        assert no_fb["scheduled_count"] == 0
+        assert no_fb["scheduled_interviews"] == []
+        assert "Carol" in no_fb["unscheduled_candidates"]
+
+        # Re-enable fallback slots for end-to-end test workflow
+        client.post(
+            "/api/settings/calendar",
+            headers=headers,
+            json={
+                "ical_url": "",
+                "google_calendar_id": "primary",
+                "timezone": "Asia/Kolkata",
+                "interview_duration_minutes": 60,
+                "buffer_minutes": 15,
+                "work_hours_start": "09:00",
+                "work_hours_end": "18:00",
+                "allow_fallback_slots": True,
+            },
+        )
+
+        # 2. Run Phase 1 workflow and test Phase 2 background streaming + skip_history SSE
+        with open(r1, "rb") as f1:
+            run_res = client.post(
+                "/api/workflows/run",
+                headers=headers,
+                data={
+                    "session_name": "Complete Feature Verification",
+                    "job_description": "Senior Python Engineer with FastAPI, SQL, Docker",
+                    "use_llm": "false",
+                    "run_background": "false",
+                },
+                files=[("files", ("carol_resume.txt", f1, "text/plain"))],
+            )
+        assert run_res.status_code == 200
+        run_id = run_res.json()["run_id"]
+        uid = run_res.json()["state"]["ranking_results"]["ranking_report"]["ranked_candidates"][0]["candidate_uid"]
+
+        bg_res = client.post(
+            f"/api/workflows/{run_id}/review-decision",
+            headers=headers,
+            json={
+                "incremental": True,
+                "auto_confirm_slots": False,
+                "background": True,
+                "decisions": [{"candidate_uid": uid, "decision": "APPROVE INTERVIEW"}],
+            },
+        )
+        assert bg_res.status_code == 200
+        assert bg_res.json()["status"] == "running_phase2"
+        assert bg_res.json()["streaming"] is True
+
+        # Wait briefly for background Phase 2 task to pause at awaiting_slot_confirmation
+        state_json = {}
+        for _ in range(30):
+            st_res = client.get(f"/api/workflows/{run_id}", headers=headers)
+            assert st_res.status_code == 200
+            state_json = st_res.json()
+            if state_json["status"] == "awaiting_slot_confirmation":
+                break
+            time.sleep(0.1)
+        assert state_json["status"] == "awaiting_slot_confirmation"
+
+        # SSE endpoint should cleanly accept skip_history=1 and terminate immediately at awaiting_slot_confirmation
+        with client.stream("GET", f"/api/workflows/{run_id}/events?skip_history=1", headers=headers) as sse_res:
+            assert sse_res.status_code == 200
+            sse_body = "".join(sse_res.iter_text())
+            assert "awaiting_slot_confirmation" in sse_body
+
+        # Confirm slots to send interview invite
+        slots = state_json["state"]["scheduled_interviews"]["scheduled_interviews"]
+        conf_res = client.post(
+            f"/api/workflows/{run_id}/confirm-slots",
+            headers=headers,
+            json={"action": "confirm", "manual_slots": slots},
+        )
+        assert conf_res.status_code == 200
+        assert conf_res.json()["status"] == "completed"
+
+        # 3. Two-way inbound reply: reschedule -> awaiting_slot_confirmation, then confirm -> confirmed
+        poll_res = client.post(f"/api/workflows/{run_id}/poll-replies", headers=headers)
+        assert poll_res.status_code == 200
+        assert poll_res.json()["configured"] is False
+
+        resched_res = client.post(
+            f"/api/workflows/{run_id}/inbound-reply",
+            headers=headers,
+            json={
+                "candidate_email": "carol.patel@example.com",
+                "subject": "Re: Interview Invitation",
+                "body": "Thanks! Can we please reschedule to 2026-12-22 at 14:30 instead?",
+            },
+        )
+        assert resched_res.status_code == 200
+        assert resched_res.json()["parsed_reply"]["intent"] == "reschedule"
+        assert resched_res.json()["status"] == "awaiting_slot_confirmation"
+        updated_slot = resched_res.json()["scheduled_interviews"]["scheduled_interviews"][0]
+        assert updated_slot["interview_date"] == "2026-12-22"
+        assert updated_slot["interview_time"] == "14:30"
+
+        confirm_reply_res = client.post(
+            f"/api/workflows/{run_id}/inbound-reply",
+            headers=headers,
+            json={
+                "candidate_email": "carol.patel@example.com",
+                "subject": "Re: Updated Slot",
+                "body": "Yes, that works for me. Confirmed!",
+            },
+        )
+        assert confirm_reply_res.status_code == 200
+        assert confirm_reply_res.json()["parsed_reply"]["intent"] == "confirm"
+        assert confirm_reply_res.json()["scheduled_interviews"]["scheduled_interviews"][0]["status"] == "confirmed"
+
+    # 4. LLM counterfactual fairness re-scoring verification
+    monkeypatch.setattr("src.utils.llm_helper.LLMHelper.is_available", lambda self: True)
+    monkeypatch.setattr(
+        "src.utils.llm_helper.LLMHelper.score_counterfactual_variant",
+        lambda self, resume_text, job_description: 8.2,
+    )
+    auditor = FairnessAuditAgent(use_llm=True)
+    audit_res = asyncio.run(
+        auditor.audit_async(
+            ranking_results={
+                "ranking_report": {
+                    "ranked_candidates": [
+                        {
+                            "candidate_uid": "uid-llm-1",
+                            "rank": 1,
+                            "comprehensive_score": 8.0,
+                            "overall_score": 8.0,
+                            "semantic_scores": {
+                                "resume": 8.0,
+                                "skills_semantic": 8.0,
+                                "experience_semantic": 8.0,
+                                "verification": 8.0,
+                                "overall": 8.0,
+                            },
+                            "evidence": [{"criterion": "Python", "quote": "Python FastAPI SQL"}],
+                            "skills": ["Python", "FastAPI", "SQL"],
+                            "experience_years": 6.0,
+                        }
+                    ]
+                }
+            },
+            anonymized_candidates=[
+                {
+                    "candidate_uid": "uid-llm-1",
+                    "anonymized_text": "[REDACTED_NAME] | [PRONOUN] | M.Tech | Python FastAPI SQL",
+                    "anonymization_verified": True,
+                }
+            ],
+            screening_results={
+                "eligible_candidates": [
+                    {
+                        "candidate_uid": "uid-llm-1",
+                        "eligible": True,
+                        "confidence_score": 0.9,
+                        "missing_evidence": [],
+                    }
+                ]
+            },
+            jd_analysis={
+                "scoring_weights": {"resume": 0.35, "skills": 0.30, "experience": 0.20, "verification": 0.15}
+            },
+            job_description="Senior Python Engineer with FastAPI and SQL",
+        )
+    )
+    assert audit_res["scoring_method"] == "llm_counterfactual"
+    assert audit_res["audited_candidates"][0]["counterfactual_test"]["scoring_method"] == "llm_counterfactual"
+    assert audit_res["overall_gate"] == "PASS"

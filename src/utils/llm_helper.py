@@ -11,6 +11,43 @@ load_dotenv(dotenv_path=_PROJECT_ENV_PATH)
 load_dotenv()
 
 
+def _load_env_setting(name: str) -> Optional[str]:
+    """Read an env var directly from .env files as a fallback when dotenv isn't populated."""
+    val = os.getenv(name)
+    if val:
+        return val.strip().strip('"\' ')
+    try:
+        for env_path in (Path(".env"), _PROJECT_ENV_PATH):
+            if env_path.exists():
+                content = env_path.read_text(encoding="utf-8")
+                m = re.search(rf'^{re.escape(name)}\s*=\s*["\']?([^"\'\r\n]+)["\']?', content, re.MULTILINE)
+                if m:
+                    return m.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
+def get_llm_provider() -> str:
+    """Return active LLM provider ('ollama' or 'gemini')."""
+    if os.getenv("HIREIQ_DISABLE_LLM") == "1":
+        return "disabled"
+    provider = (_load_env_setting("LLM_PROVIDER") or "gemini").lower()
+    if provider in ("ollama", "local"):
+        return "ollama"
+    return "gemini"
+
+
+def get_ollama_base_url() -> str:
+    """Return base URL for local Ollama server."""
+    return (_load_env_setting("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
+
+
+def get_ollama_model(default: str = "qwen2.5:7b") -> str:
+    """Return configured local Ollama model name."""
+    return _load_env_setting("OLLAMA_MODEL") or default
+
+
 def load_key_from_env_file() -> Optional[str]:
     """Try to load a Gemini API key from .env directly"""
     if os.getenv("HIREIQ_DISABLE_LLM") == "1":
@@ -33,9 +70,11 @@ def load_key_from_env_file() -> Optional[str]:
 
 
 def get_gemini_api_key() -> Optional[str]:
-    """Retrieve Gemini API key from environment or .env file"""
+    """Retrieve active LLM credential or local provider sentinel."""
     if os.getenv("HIREIQ_DISABLE_LLM") == "1":
         return None
+    if get_llm_provider() == "ollama":
+        return "ollama-local"
     key = os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY')
     if not key or key in ("your_actual_api_key_here", "your_gemini_api_key"):
         file_key = load_key_from_env_file()
@@ -47,7 +86,9 @@ def get_gemini_api_key() -> Optional[str]:
 
 
 def get_gemini_model(default: str = "gemini-3.8-flash") -> str:
-    """Retrieve Gemini model name from environment or fallback default"""
+    """Retrieve active model name (local Ollama model when LLM_PROVIDER=ollama, else Gemini)."""
+    if get_llm_provider() == "ollama":
+        return get_ollama_model()
     return os.getenv('GEMINI_MODEL') or os.getenv('GOOGLE_MODEL') or default
 
 
@@ -100,6 +141,50 @@ class GeminiCompletions:
 
         return {"text": str(part)}
 
+    def _create_ollama(
+        self,
+        model: Optional[str],
+        messages: Optional[List[Dict[str, Any]]],
+        temperature: float,
+        max_tokens: Optional[int],
+        response_format: Optional[Dict[str, Any]],
+    ) -> GeminiResponse:
+        target_model = self._client.model
+        if model and not model.startswith("gemini"):
+            target_model = model
+
+        ollama_messages: List[Dict[str, str]] = []
+        for message in messages or []:
+            role = message.get("role", "user")
+            content = message.get("content", "")
+            if isinstance(content, list):
+                text_parts = [
+                    p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                ]
+                content = "\n".join(text_parts)
+            ollama_messages.append({"role": role, "content": str(content)})
+
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "messages": ollama_messages,
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "num_predict": max(max_tokens or 1024, 1536),
+            },
+        }
+        if response_format and response_format.get("type") == "json_object":
+            payload["format"] = "json"
+
+        url = f"{self._client.ollama_base_url}/api/chat"
+        response = requests.post(url, json=payload, timeout=180)
+        if not response.ok:
+            raise Exception(f"Ollama request failed ({response.status_code}): {response.text}")
+
+        data = response.json()
+        content = data.get("message", {}).get("content", "")
+        return GeminiResponse(content, data)
+
     def create(
         self,
         model: Optional[str] = None,
@@ -109,6 +194,9 @@ class GeminiCompletions:
         response_format: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> GeminiResponse:
+        if self._client.provider == "ollama":
+            return self._create_ollama(model, messages, temperature, max_tokens, response_format)
+
         model_name = model or self._client.model
         if not model_name:
             raise ValueError("Gemini model name is required")
@@ -184,6 +272,8 @@ class GeminiChat:
 
 class GeminiClient:
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None, base_url: Optional[str] = None):
+        self.provider = get_llm_provider()
+        self.ollama_base_url = get_ollama_base_url()
         self.api_key = api_key or get_gemini_api_key()
         self.model = model or get_gemini_model()
         self.base_url = (base_url or get_gemini_base_url()).rstrip('/')
@@ -191,21 +281,25 @@ class GeminiClient:
 
 
 def get_gemini_client():
-    """Create a native Gemini client."""
+    """Create the configured LLM client (local Ollama or Gemini)."""
     return GeminiClient()
 
 
 class LLMHelper:
     def __init__(self):
+        self.provider = get_llm_provider()
         self.api_key = get_gemini_api_key()
         self.model = get_gemini_model("gemini-2.5-flash")
-        self.base_url = get_gemini_base_url()
+        self.base_url = get_ollama_base_url() if self.provider == "ollama" else get_gemini_base_url()
         self.client = get_gemini_client()
-        
+
         if self.is_available():
-            print(f"✅ Gemini API configured with model: {self.model}")
+            if self.provider == "ollama":
+                print(f"✅ Local Ollama configured with model: {self.model} ({self.base_url})")
+            else:
+                print(f"✅ Gemini API configured with model: {self.model}")
         else:
-            print("❌ No valid Gemini API key found (set GEMINI_API_KEY in .env)")
+            print("❌ No valid LLM backend configured (set LLM_PROVIDER=ollama or GEMINI_API_KEY in .env)")
 
     def is_available(self) -> bool:
         return bool(self.api_key and self.api_key not in ("your_actual_api_key_here", "your_gemini_api_key"))
@@ -337,7 +431,8 @@ class LLMHelper:
         """
         
         try:
-            print("   🤖 Calling Gemini API...")
+            label = f"Ollama ({self.model})" if self.provider == "ollama" else "Gemini API"
+            print(f"   🤖 Calling {label}...")
             client = get_gemini_client()
             response = client.chat.completions.create(
                 model=self.model,
@@ -386,3 +481,68 @@ class LLMHelper:
                 "meets_minimum_requirements": False,
                 "profile_links": profile_links
             }
+
+    def score_counterfactual_variant(self, resume_text: str, job_description: str) -> Optional[float]:
+        """Score a counterfactual anonymized resume variant against the JD on a 0-10 scale."""
+        if not self.is_available() or not resume_text.strip():
+            return None
+        try:
+            client = get_gemini_client()
+            prompt = (
+                "Score this strictly anonymized candidate resume against the job description on a 0.0 to 10.0 scale "
+                "based ONLY on skills, experience, and evidence. Return JSON: {\"score\": <float>}.\n\n"
+                f"JOB DESCRIPTION:\n{job_description[:1800]}\n\n"
+                f"ANONYMIZED RESUME:\n{resume_text[:2800]}"
+            )
+            response = client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "Return only valid JSON with a numeric 'score' between 0 and 10."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.0,
+                max_tokens=120,
+                response_format={"type": "json_object"},
+            )
+            raw = response.choices[0].message.content
+            cleaned = re.sub(r'^```(?:json)?\s*', '', raw.strip(), flags=re.IGNORECASE)
+            cleaned = re.sub(r'\s*```$', '', cleaned).strip()
+            m = re.search(r'\{.*\}', cleaned, re.DOTALL)
+            parsed = json.loads(m.group() if m else cleaned)
+            val = float(parsed.get("score"))
+            return round(max(0.0, min(10.0, val)), 2)
+        except Exception:
+            return None
+
+    def classify_candidate_reply(self, subject: str, body: str) -> Optional[Dict[str, Any]]:
+        """Classify candidate email reply intent ('confirm'|'reschedule'|'decline') and extract alternate date/time."""
+        if not self.is_available():
+            return None
+        try:
+            client = get_gemini_client()
+            prompt = (
+                "Analyze this candidate reply to an interview invitation.\n"
+                "Return JSON with keys:\n"
+                "  intent: 'confirm' | 'reschedule' | 'decline'\n"
+                "  proposed_date: string or null (YYYY-MM-DD if stated, or descriptive date)\n"
+                "  proposed_time: string or null (e.g. '02:00 PM')\n"
+                "  summary: short 1-sentence summary\n\n"
+                f"Subject: {subject}\nBody:\n{body[:2000]}"
+            )
+            response = client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "Return only valid JSON."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.0,
+                max_tokens=200,
+                response_format={"type": "json_object"},
+            )
+            raw = response.choices[0].message.content
+            cleaned = re.sub(r'^```(?:json)?\s*', '', raw.strip(), flags=re.IGNORECASE)
+            cleaned = re.sub(r'\s*```$', '', cleaned).strip()
+            m = re.search(r'\{.*\}', cleaned, re.DOTALL)
+            return json.loads(m.group() if m else cleaned)
+        except Exception:
+            return None

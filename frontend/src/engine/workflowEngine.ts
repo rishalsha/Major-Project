@@ -9,6 +9,7 @@ import {
   WorkflowNodeDefinition,
   WorkflowNodeId,
   WorkflowNodeRuntime,
+  WorkflowResumeCounts,
   WorkflowRunState,
 } from '../types/hireiq';
 
@@ -510,12 +511,12 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'manual_review_queue',
     phase: 2,
     label: 'FLAG / LOW CONFIDENCE',
-    labelPos: { x: 107, y: 516 },
+    labelPos: { x: 107, y: 528 },
     branchKey: 'quality_flag',
     waypoints: [
       { x: 337, y: 424 },
-      { x: 337, y: 460 },
-      { x: 107, y: 460 },
+      { x: 337, y: 480 },
+      { x: 107, y: 480 },
       { x: 107, y: 574 },
     ],
     durationTicks: 5,
@@ -780,8 +781,7 @@ export function buildNodeOutputPayload(
       return {
         summary: `Counterfactual consistency ${job.fairnessPassRate}% pass rate · ${flaggedCount} manual-review flag(s).`,
         payload: {
-          counterfactual_tests_run: 24,
-          mean_score_delta: '0.52%',
+          counterfactual_tests_run: candidates.length * 3,
           fairness_pass_rate: `${job.fairnessPassRate}%`,
           flagged_for_manual_review: flaggedCount,
         },
@@ -831,9 +831,11 @@ export function buildNodeOutputPayload(
       return {
         summary: 'Checked panel calendars and proposed mutual interview slots.',
         payload: {
-          candidate: decisionContext?.candidateName ?? topCandidate?.fullName ?? 'Candidate',
-          proposed_slots: topCandidate?.proposedSlots ?? ['Thu, Oct 29 · 10:30 AM IST'],
-          panel_available: true,
+          candidate: decisionContext?.candidateName ?? topCandidate?.fullName ?? 'Approved candidate(s)',
+          proposed_slots:
+            topCandidate?.proposedSlots && topCandidate.proposedSlots.length > 0
+              ? topCandidate.proposedSlots
+              : ['Awaiting scheduling run'],
         },
       };
     case 'slot_confirmed_gate':
@@ -841,15 +843,14 @@ export function buildNodeOutputPayload(
         summary: 'Evaluated candidate & panel slot confirmation.',
         payload: {
           reschedule_needed: branchConfig.slotRequiresReschedule,
-          confirmed_slot: topCandidate?.proposedSlots[0] ?? 'Thu, Oct 29 · 10:30 AM IST',
+          confirmed_slot: topCandidate?.selectedSlot ?? topCandidate?.proposedSlots[0] ?? 'Pending confirmation',
         },
       };
     case 'request_new_availability':
       return {
-        summary: 'Requested alternate time window from candidate and re-routed to Scheduling Agent.',
+        summary: 'Requested alternate availability / calendar feed and re-routed to Scheduling Agent.',
         payload: {
-          retry_cycle: 1,
-          new_availability_received: true,
+          reschedule_requested: branchConfig.slotRequiresReschedule,
         },
       };
     case 'communication_agent':
@@ -958,7 +959,37 @@ export function createAwaitingReviewWorkflowState(
     state = advanceWorkflowTick(state, job, candidates);
     guard += 1;
   }
-  return { ...state, isPlaying: false };
+  const uploaded = job.uploadedResumesCount || candidates.length;
+  const valid = job.validResumesCount || candidates.length;
+  const ranked = candidates.length;
+  const flagged = candidates.filter((c) => c.fairnessStatus === 'flagged_manual_review').length;
+  const fairnessPass = Math.max(0, ranked - flagged);
+  const bgYes = candidates.filter((c) => Boolean(c.verificationDetails?.sourceChecks?.length)).length;
+  const bgNo = Math.max(0, ranked - bgYes);
+  const resumeCounts: WorkflowResumeCounts = {
+    uploaded,
+    parsed: uploaded,
+    valid,
+    eligible: ranked,
+    bgYes: branchConfig.verificationNeeded ? (bgYes > 0 ? bgYes : ranked) : 0,
+    bgNo: branchConfig.verificationNeeded ? bgNo : ranked,
+    verified: branchConfig.verificationNeeded ? (bgYes > 0 ? bgYes : ranked) : undefined,
+    ranked,
+    fairnessPass,
+    flagged,
+  };
+  const finalEdges = applySplitBranchVisibility(
+    applyEdgeResumeCounts(state.edges, resumeCounts),
+    state.nodes,
+    resumeCounts
+  );
+  return {
+    ...state,
+    isPlaying: false,
+    resumeCounts,
+    nodes: finalEdges.nodes,
+    edges: finalEdges.edges,
+  };
 }
 
 function getOutgoingEdgesForNode(
@@ -1332,6 +1363,311 @@ export function applyRecruiterDecisionToWorkflow(
   };
 }
 
+export function settlePhase2WorkflowState(
+  state: WorkflowRunState,
+  opts: { hasApproved: boolean; hasRejected: boolean; approvedCount?: number; rejectedCount?: number }
+): WorkflowRunState {
+  const { hasApproved, hasRejected, approvedCount = 0, rejectedCount = 0 } = opts;
+  const nodes = { ...state.nodes };
+  const edges = { ...state.edges };
+
+  nodes.human_recruiter_review = {
+    ...nodes.human_recruiter_review,
+    status: 'completed',
+    progress: 100,
+    outputSummary: `Recruiter finalized batch: ${approvedCount} approved, ${rejectedCount} rejected.`,
+  };
+  edges.e_human_rdec = { id: 'e_human_rdec', status: 'completed', progress: 100 };
+
+  nodes.recruiter_decision = {
+    ...nodes.recruiter_decision,
+    status: 'completed',
+    progress: 100,
+    outputSummary:
+      hasApproved && hasRejected
+        ? `${approvedCount} approved -> Scheduling | ${rejectedCount} rejected -> Communication.`
+        : hasApproved
+          ? `${approvedCount} approved -> 5. Interview Scheduling Agent.`
+          : `${rejectedCount} rejected -> 6. Communication Agent.`,
+  };
+
+  if (hasApproved) {
+    edges.e_rdec_sched = { id: 'e_rdec_sched', status: 'completed', progress: 100 };
+    nodes.interview_scheduling = {
+      ...nodes.interview_scheduling,
+      status: 'completed',
+      progress: 100,
+      outputSummary: `Scheduled ${approvedCount} non-overlapping interview slot(s).`,
+    };
+    edges.e_sched_slot = { id: 'e_sched_slot', status: 'completed', progress: 100 };
+    nodes.slot_confirmed_gate = {
+      ...nodes.slot_confirmed_gate,
+      status: 'completed',
+      progress: 100,
+      outputSummary: 'Slots confirmed for communication dispatch.',
+    };
+    edges.e_slot_req = { id: 'e_slot_req', status: 'skipped', progress: 0 };
+    nodes.request_new_availability = {
+      ...nodes.request_new_availability,
+      status: 'skipped',
+      progress: 0,
+    };
+    edges.e_req_sched = { id: 'e_req_sched', status: 'skipped', progress: 0 };
+    edges.e_slot_comm = { id: 'e_slot_comm', status: 'completed', progress: 100 };
+  } else {
+    edges.e_rdec_sched = { id: 'e_rdec_sched', status: 'skipped', progress: 0 };
+    nodes.interview_scheduling = { ...nodes.interview_scheduling, status: 'skipped', progress: 0 };
+    edges.e_sched_slot = { id: 'e_sched_slot', status: 'skipped', progress: 0 };
+    nodes.slot_confirmed_gate = { ...nodes.slot_confirmed_gate, status: 'skipped', progress: 0 };
+    edges.e_slot_req = { id: 'e_slot_req', status: 'skipped', progress: 0 };
+    nodes.request_new_availability = {
+      ...nodes.request_new_availability,
+      status: 'skipped',
+      progress: 0,
+    };
+    edges.e_req_sched = { id: 'e_req_sched', status: 'skipped', progress: 0 };
+    edges.e_slot_comm = { id: 'e_slot_comm', status: 'skipped', progress: 0 };
+  }
+
+  edges.e_rdec_comm = {
+    id: 'e_rdec_comm',
+    status: hasRejected ? 'completed' : 'skipped',
+    progress: hasRejected ? 100 : 0,
+  };
+
+  nodes.communication_agent = {
+    ...nodes.communication_agent,
+    status: 'completed',
+    progress: 100,
+    outputSummary: `Dispatched ${approvedCount} interview invite(s) and ${rejectedCount} status notification(s).`,
+  };
+  edges.e_comm_sqlite = { id: 'e_comm_sqlite', status: 'completed', progress: 100 };
+  nodes.sqlite_store = {
+    ...nodes.sqlite_store,
+    status: 'completed',
+    progress: 100,
+    outputSummary: 'Saved candidates, slots, emails, and audit logs to SQLite.',
+  };
+  edges.e_sqlite_dash = { id: 'e_sqlite_dash', status: 'completed', progress: 100 };
+  nodes.dashboard_output = {
+    ...nodes.dashboard_output,
+    status: 'completed',
+    progress: 100,
+    outputSummary: 'End-to-end hiring workflow completed.',
+  };
+
+  const nextCounts: WorkflowResumeCounts = {
+    ...(state.resumeCounts || {}),
+    approved: approvedCount,
+    rejected: rejectedCount,
+    slotConfirmed: state.resumeCounts?.slotConfirmed ?? (hasApproved ? approvedCount : 0),
+    slotNeedsNew: state.resumeCounts?.slotNeedsNew ?? 0,
+  };
+  const splitApplied = applySplitBranchVisibility(
+    applyEdgeResumeCounts(edges, nextCounts),
+    nodes,
+    nextCounts
+  );
+
+  return {
+    ...state,
+    isPlaying: false,
+    awaitingRecruiterDecision: false,
+    completed: true,
+    lastDecisionBranch: hasApproved ? 'approve' : 'reject',
+    resumeCounts: nextCounts,
+    nodes: splitApplied.nodes,
+    edges: splitApplied.edges,
+  };
+}
+
+/**
+ * Ensure both branches of any decision diamond remain visibly active/completed whenever
+ * resumes split across both conditions (e.g. some have links + some don't; some flagged + some pass).
+ */
+export function applySplitBranchVisibility(
+  edgesInput: Record<string, WorkflowEdgeRuntime>,
+  nodesInput: Record<WorkflowNodeId, WorkflowNodeRuntime>,
+  counts: WorkflowResumeCounts
+): {
+  edges: Record<string, WorkflowEdgeRuntime>;
+  nodes: Record<WorkflowNodeId, WorkflowNodeRuntime>;
+} {
+  const edges = { ...edgesInput };
+  const nodes = { ...nodesInput };
+
+  // 1. Verification Needed? split (YES if bgYes > 0 AND NO if bgNo > 0)
+  if (counts.bgYes !== undefined && counts.bgNo !== undefined) {
+    const vGateDone = nodes.verification_gate?.status === 'completed' || nodes.candidate_ranking?.status !== 'idle';
+    if (vGateDone) {
+      if (counts.bgYes > 0) {
+        if (edges.e_vgate_bg.status === 'skipped' || edges.e_vgate_bg.status === 'idle') {
+          edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'completed', progress: 100 };
+        }
+        if (nodes.background_verification.status === 'skipped') {
+          nodes.background_verification = { ...nodes.background_verification, status: 'completed', progress: 100 };
+        }
+        if (edges.e_bg_rank.status === 'skipped') {
+          edges.e_bg_rank = { ...edges.e_bg_rank, status: 'completed', progress: 100 };
+        }
+      }
+      if (counts.bgNo > 0) {
+        if (edges.e_vgate_rank.status === 'skipped' || edges.e_vgate_rank.status === 'idle') {
+          edges.e_vgate_rank = {
+            ...edges.e_vgate_rank,
+            status: nodes.candidate_ranking?.status === 'completed' || nodes.candidate_ranking?.status === 'running' ? 'completed' : 'flowing',
+            progress: nodes.candidate_ranking?.status === 'completed' || nodes.candidate_ranking?.status === 'running' ? 100 : 40,
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Quality / Fairness Gate split (FLAG if flagged > 0 AND PASS if fairnessPass > 0)
+  if (counts.flagged !== undefined && counts.fairnessPass !== undefined) {
+    const qGateDone = nodes.quality_gate?.status === 'completed' || nodes.human_recruiter_review?.status !== 'idle';
+    if (qGateDone) {
+      if (counts.flagged > 0) {
+        edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'completed', progress: 100 };
+        nodes.manual_review_queue = { ...nodes.manual_review_queue, status: 'flagged', progress: 100 };
+        edges.e_manual_human = { ...edges.e_manual_human, status: 'completed', progress: 100 };
+      }
+      if (counts.fairnessPass > 0) {
+        const humanReached = nodes.human_recruiter_review?.status !== 'idle';
+        edges.e_qgate_human = {
+          ...edges.e_qgate_human,
+          status: humanReached ? 'completed' : 'flowing',
+          progress: humanReached ? 100 : 40,
+        };
+      }
+    }
+  }
+
+  // 3. Slot Confirmed? split (YES if slotConfirmed > 0 AND NO if slotNeedsNew > 0)
+  if (counts.slotConfirmed !== undefined && counts.slotNeedsNew !== undefined) {
+    const slotDone = nodes.slot_confirmed_gate?.status === 'completed';
+    if (slotDone) {
+      if (counts.slotConfirmed > 0) {
+        edges.e_slot_comm = { ...edges.e_slot_comm, status: 'completed', progress: 100 };
+      }
+      if (counts.slotNeedsNew > 0) {
+        edges.e_slot_req = { ...edges.e_slot_req, status: 'completed', progress: 100 };
+        nodes.request_new_availability = {
+          ...nodes.request_new_availability,
+          status: 'completed',
+          progress: 100,
+        };
+        edges.e_req_sched = { ...edges.e_req_sched, status: 'completed', progress: 100 };
+      }
+    }
+  }
+
+  return { edges, nodes };
+}
+
+/**
+ * Populate resume/candidate count labels along every edge from real pipeline metrics.
+ */
+export function applyEdgeResumeCounts(
+  edges: Record<string, WorkflowEdgeRuntime>,
+  counts: WorkflowResumeCounts
+): Record<string, WorkflowEdgeRuntime> {
+  const next = { ...edges };
+  const uploaded =
+    counts.uploaded ?? counts.valid ?? counts.parsed ?? counts.eligible ?? counts.ranked;
+  if (!uploaded || uploaded <= 0) return next;
+
+  const setCount = (edgeId: string, passed: number | undefined, total: number | undefined) => {
+    const rt = next[edgeId];
+    if (!rt || passed === undefined || total === undefined || total <= 0) return;
+    next[edgeId] = {
+      ...rt,
+      passedCount: passed,
+      totalCount: total,
+      countLabel: `${passed}/${total}`,
+    };
+  };
+
+  setCount('e_start_orch', uploaded, uploaded);
+  setCount('e_orch_parse', uploaded, uploaded);
+  setCount('e_orch_valid', uploaded, uploaded);
+
+  const parsed = counts.parsed ?? uploaded;
+  setCount('e_parse_anon', parsed, uploaded);
+  setCount('e_anon_sync', parsed, uploaded);
+
+  const valid = counts.valid;
+  setCount('e_valid_sync', valid, uploaded);
+  setCount('e_sync_screen', valid ?? parsed, uploaded);
+
+  const eligible = counts.eligible;
+  setCount('e_screen_vgate', eligible, uploaded);
+
+  const vGateDenom = eligible ?? valid ?? uploaded;
+  const rawBgYes = counts.bgYes;
+  const rawBgNo = counts.bgNo;
+  const bgYes =
+    rawBgYes !== undefined && eligible !== undefined
+      ? Math.min(rawBgYes, eligible)
+      : rawBgYes;
+  const bgNo =
+    rawBgNo !== undefined && eligible !== undefined && bgYes !== undefined && bgYes + rawBgNo > eligible
+      ? Math.max(0, eligible - bgYes)
+      : rawBgNo;
+  if (bgYes !== undefined && bgNo !== undefined) {
+    setCount('e_vgate_bg', bgYes, vGateDenom);
+    setCount('e_bg_rank', counts.verified !== undefined ? Math.min(counts.verified, bgYes) : bgYes, vGateDenom);
+    setCount('e_vgate_rank', bgNo, vGateDenom);
+  } else if (counts.verified !== undefined) {
+    setCount('e_vgate_bg', counts.verified, vGateDenom);
+    setCount('e_bg_rank', counts.verified, vGateDenom);
+  } else if (eligible !== undefined) {
+    setCount('e_vgate_bg', eligible, uploaded);
+    setCount('e_vgate_rank', eligible, uploaded);
+  }
+
+  const ranked = counts.ranked;
+  setCount('e_rank_fair', ranked, uploaded);
+  setCount('e_fair_qgate', ranked, uploaded);
+  setCount('e_human_rdec', ranked, uploaded);
+
+  const fairnessTotal =
+    ranked ??
+    (counts.flagged !== undefined && counts.fairnessPass !== undefined
+      ? counts.flagged + counts.fairnessPass
+      : uploaded);
+  if (counts.flagged !== undefined && fairnessTotal > 0) {
+    const fairnessPass = counts.fairnessPass ?? Math.max(0, fairnessTotal - counts.flagged);
+    setCount('e_qgate_manual', counts.flagged, fairnessTotal);
+    setCount('e_manual_human', counts.flagged, fairnessTotal);
+    setCount('e_qgate_human', fairnessPass, fairnessTotal);
+  } else if (ranked !== undefined) {
+    setCount('e_qgate_human', ranked, ranked);
+  }
+
+  const baseDecisionTotal = ranked ?? uploaded;
+  if (counts.approved !== undefined) {
+    setCount('e_rdec_sched', counts.approved, baseDecisionTotal);
+    setCount('e_sched_slot', counts.approved, counts.approved);
+    const slotConfirmed = counts.slotConfirmed ?? counts.approved;
+    setCount('e_slot_comm', slotConfirmed, counts.approved > 0 ? counts.approved : baseDecisionTotal);
+    if (counts.slotNeedsNew !== undefined && counts.slotNeedsNew > 0) {
+      setCount('e_slot_req', counts.slotNeedsNew, counts.approved);
+      setCount('e_req_sched', counts.slotNeedsNew, counts.approved);
+    }
+  }
+  if (counts.rejected !== undefined) {
+    setCount('e_rdec_comm', counts.rejected, baseDecisionTotal);
+  }
+  if (counts.approved !== undefined || counts.rejected !== undefined) {
+    const decided = (counts.approved ?? 0) + (counts.rejected ?? 0);
+    setCount('e_comm_sqlite', decided, baseDecisionTotal);
+    setCount('e_sqlite_dash', decided, uploaded);
+  }
+
+  return next;
+}
+
 export function getSyncBranchProgress(state: WorkflowRunState): {
   ready: number;
   total: number;
@@ -1346,7 +1682,11 @@ export interface LiveWorkflowSseEvent {
   stage?: string;
   event_type?: string;
   node_id?: string;
+  status?: string;
   summary?: string;
+  completed?: number;
+  total?: number;
+  eligible_count?: number;
   details?: Record<string, any>;
 }
 
@@ -1361,6 +1701,20 @@ export function applyLiveWorkflowEvent(
   const nodes = { ...state.nodes };
   const edges = { ...state.edges };
   const branchConfig = { ...state.branchConfig };
+  const counts: WorkflowResumeCounts = { ...(state.resumeCounts || {}) };
+
+  const finalize = (extra: Partial<WorkflowRunState> = {}): WorkflowRunState => {
+    const withCounts = applyEdgeResumeCounts(edges, counts);
+    const withSplits = applySplitBranchVisibility(withCounts, nodes, counts);
+    return {
+      ...state,
+      branchConfig,
+      resumeCounts: counts,
+      nodes: withSplits.nodes,
+      edges: withSplits.edges,
+      ...extra,
+    };
+  };
 
   const markNodeCompleted = (id: WorkflowNodeId, summary?: string, status: 'completed' | 'flagged' = 'completed') => {
     nodes[id] = {
@@ -1408,16 +1762,35 @@ export function applyLiveWorkflowEvent(
   const evtType = evt.event_type || '';
   const nodeId = evt.node_id as WorkflowNodeId | undefined;
 
+  if (evtType === 'candidate_screened') {
+    const total = Number(evt.total ?? counts.valid ?? counts.uploaded ?? 0);
+    const done = Number(evt.completed ?? 0);
+    if (evt.eligible_count !== undefined) counts.eligible = Number(evt.eligible_count);
+    const pct = total > 0 ? Math.min(95, Math.round((done / total) * 100)) : 50;
+    markNodeRunning('resume_screening', evt.summary, pct);
+    return finalize();
+  }
+
+  if (evtType === 'candidate_ranked') {
+    const total = Number(evt.total ?? counts.eligible ?? 0);
+    const done = Number(evt.completed ?? 0);
+    counts.ranked = done;
+    const pct = total > 0 ? Math.min(95, Math.round((done / total) * 100)) : 50;
+    markNodeRunning('candidate_ranking', evt.summary, pct);
+    return finalize();
+  }
+
   if (evt.stage === 'background_verification' && evtType !== 'node_completed') {
     branchConfig.verificationNeeded = true;
     markNodeCompleted('verification_gate');
     edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'completed', progress: 100 };
-    markNodeRunning(
-      'background_verification',
-      evt.summary,
-      evtType === 'node_started' ? 30 : 65
-    );
-    return { ...state, branchConfig, nodes, edges };
+    if (evtType === 'candidate_verification_completed') {
+      counts.verified = (counts.verified ?? 0) + 1;
+    }
+    const denom = counts.eligible ?? counts.valid ?? counts.uploaded ?? 1;
+    const pct = evtType === 'node_started' ? 30 : Math.min(95, Math.round(((counts.verified ?? 1) / Math.max(denom, 1)) * 100));
+    markNodeRunning('background_verification', evt.summary, pct);
+    return finalize();
   }
 
   if (!nodeId || !(nodeId in nodes)) {
@@ -1459,91 +1832,204 @@ export function applyLiveWorkflowEvent(
       edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
     }
     markNodeRunning(nodeId, evt.summary);
-    return { ...state, branchConfig, nodes, edges };
+    return finalize();
   }
 
   if (evtType === 'node_completed') {
     if (nodeId === 'orchestrator') {
+      if (evt.details?.resume_count !== undefined) {
+        counts.uploaded = Number(evt.details.resume_count);
+      }
       markNodeCompleted('start_ui');
       edges.e_start_orch = { ...edges.e_start_orch, status: 'completed', progress: 100 };
       markNodeCompleted('orchestrator');
       flowOutgoingFrom('orchestrator');
-      return { ...state, branchConfig, nodes, edges };
+      return finalize();
     }
     if (nodeId === 'anonymization') {
+      if (evt.details?.parsed_count !== undefined) counts.parsed = Number(evt.details.parsed_count);
+      if (evt.details?.total_files !== undefined && !counts.uploaded) counts.uploaded = Number(evt.details.total_files);
       markNodeCompleted('resume_parsing');
       edges.e_orch_parse = { ...edges.e_orch_parse, status: 'completed', progress: 100 };
       edges.e_parse_anon = { ...edges.e_parse_anon, status: 'completed', progress: 100 };
     }
+    if (nodeId === 'input_validation' && evt.details?.valid_count !== undefined) {
+      counts.valid = Number(evt.details.valid_count);
+    }
+    if (nodeId === 'sync_join') {
+      if (evt.details?.validated_count !== undefined) counts.valid = Number(evt.details.validated_count);
+      if (evt.details?.total !== undefined && !counts.uploaded) counts.uploaded = Number(evt.details.total);
+      if (evt.details?.bg_yes_count !== undefined) counts.bgYes = Number(evt.details.bg_yes_count);
+      if (evt.details?.bg_no_count !== undefined) counts.bgNo = Number(evt.details.bg_no_count);
+    }
     if (nodeId === 'resume_screening') {
-      markNodeCompleted('resume_screening', evt.summary);
+      if (evt.details?.eligible_count !== undefined) counts.eligible = Number(evt.details.eligible_count);
+      if (evt.details?.total_screened !== undefined && !counts.valid) counts.valid = Number(evt.details.total_screened);
+      const screenedTotal = Number(evt.details?.total_screened ?? counts.valid ?? counts.uploaded ?? 0);
+      const eligTotal = Number(evt.details?.eligible_count ?? counts.eligible ?? screenedTotal);
+      const filteredOut = Math.max(0, screenedTotal - eligTotal);
+      const summary =
+        evt.summary ||
+        (filteredOut > 0
+          ? `Screened ${screenedTotal} resumes: ${eligTotal} eligible passed forward, ${filteredOut} screened out (ineligible).`
+          : `Screened ${screenedTotal} resumes: all ${eligTotal} eligible.`);
+      markNodeCompleted('resume_screening', summary);
       edges.e_screen_vgate = { ...edges.e_screen_vgate, status: 'flowing', progress: 45 };
-      if (branchConfig.verificationNeeded) {
+      if ((counts.bgYes ?? 0) > 0 || branchConfig.verificationNeeded) {
         edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'flowing', progress: 30 };
       }
-      return { ...state, branchConfig, nodes, edges };
+      if ((counts.bgNo ?? 0) > 0) {
+        edges.e_vgate_rank = { ...edges.e_vgate_rank, status: 'flowing', progress: 30 };
+      }
+      return finalize();
     }
     if (nodeId === 'background_verification') {
+      if (evt.details?.verified_count !== undefined) counts.verified = Number(evt.details.verified_count);
+      if (evt.details?.bg_yes_count !== undefined) counts.bgYes = Number(evt.details.bg_yes_count);
+      if (evt.details?.bg_no_count !== undefined) counts.bgNo = Number(evt.details.bg_no_count);
       branchConfig.verificationNeeded = true;
       markNodeCompleted('verification_gate');
       edges.e_vgate_bg = { ...edges.e_vgate_bg, status: 'completed', progress: 100 };
       markNodeCompleted('background_verification', evt.summary);
       edges.e_bg_rank = { ...edges.e_bg_rank, status: 'flowing', progress: 35 };
-      return { ...state, branchConfig, nodes, edges };
+      return finalize();
+    }
+    if (nodeId === 'candidate_ranking') {
+      if (evt.details?.total_ranked !== undefined) counts.ranked = Number(evt.details.total_ranked);
+      if (evt.details?.bg_yes_count !== undefined) counts.bgYes = Number(evt.details.bg_yes_count);
+      if (evt.details?.bg_no_count !== undefined) counts.bgNo = Number(evt.details.bg_no_count);
     }
     if (nodeId === 'fairness_audit') {
-      const gateStr = String(evt.details?.overall_gate || 'PASS');
-      const flagged = gateStr !== 'PASS';
+      const flaggedCount = Number(evt.details?.flagged_count ?? 0);
+      const totalRanked = Number(evt.details?.total_ranked ?? counts.ranked ?? 0);
+      const passedCount = Number(evt.details?.passed_count ?? Math.max(0, totalRanked - flaggedCount));
+      const gateStr = String(evt.details?.overall_gate || (flaggedCount > 0 ? 'FLAG / LOW CONFIDENCE' : 'PASS'));
+      const flagged = gateStr !== 'PASS' || flaggedCount > 0;
+      counts.flagged = flaggedCount;
+      counts.fairnessPass = passedCount;
+      counts.ranked = totalRanked;
       branchConfig.qualityGateFlagged = flagged;
       markNodeCompleted('fairness_audit', evt.summary);
       edges.e_fair_qgate = { ...edges.e_fair_qgate, status: 'flowing', progress: 40 };
-      if (flagged) {
+      if (flaggedCount > 0) {
         edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'flowing', progress: 25 };
-        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
       } else {
-        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'flowing', progress: 25 };
         edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'skipped', progress: 0 };
         nodes.manual_review_queue = { ...nodes.manual_review_queue, status: 'skipped', progress: 0 };
       }
-      return { ...state, branchConfig, nodes, edges };
+      if (passedCount > 0 || !flagged) {
+        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'flowing', progress: 25 };
+      } else {
+        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
+      }
+      return finalize();
     }
     if (nodeId === 'manual_review_queue') {
+      if (evt.details?.queued_count !== undefined) counts.flagged = Number(evt.details.queued_count);
+      if (counts.fairnessPass === undefined && counts.ranked !== undefined && counts.flagged !== undefined) {
+        counts.fairnessPass = Math.max(0, counts.ranked - counts.flagged);
+      }
       branchConfig.qualityGateFlagged = true;
       markNodeCompleted('quality_gate');
       markNodeCompleted('manual_review_queue', evt.summary, 'flagged');
       edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'completed', progress: 100 };
       edges.e_manual_human = { ...edges.e_manual_human, status: 'flowing', progress: 35 };
-      edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
-      return { ...state, branchConfig, nodes, edges };
+      if ((counts.fairnessPass ?? 0) === 0) {
+        edges.e_qgate_human = { ...edges.e_qgate_human, status: 'skipped', progress: 0 };
+      }
+      return finalize();
     }
     if (nodeId === 'human_recruiter_review') {
+      if (evt.details?.total_ranked !== undefined) counts.ranked = Number(evt.details.total_ranked);
       markNodeCompleted('quality_gate');
       edges.e_fair_qgate = { ...edges.e_fair_qgate, status: 'completed', progress: 100 };
-      if (nodes.manual_review_queue.status === 'idle') {
+      if ((counts.flagged ?? 0) === 0 && nodes.manual_review_queue.status === 'idle') {
         nodes.manual_review_queue = { ...nodes.manual_review_queue, status: 'skipped', progress: 0 };
         edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'skipped', progress: 0 };
         edges.e_manual_human = { ...edges.e_manual_human, status: 'skipped', progress: 0 };
         edges.e_qgate_human = { ...edges.e_qgate_human, status: 'completed', progress: 100 };
       } else {
         edges.e_manual_human = { ...edges.e_manual_human, status: 'completed', progress: 100 };
+        if ((counts.fairnessPass ?? 0) > 0) {
+          edges.e_qgate_human = { ...edges.e_qgate_human, status: 'completed', progress: 100 };
+        }
       }
       nodes.human_recruiter_review = {
         ...nodes.human_recruiter_review,
         status: 'paused_human',
         progress: 100,
       };
-      return {
-        ...state,
-        branchConfig,
-        awaitingRecruiterDecision: true,
-        nodes,
-        edges,
-      };
+      return finalize({ awaitingRecruiterDecision: true });
+    }
+
+    if (nodeId === 'dashboard_output') {
+      markNodeCompleted('dashboard_output', evt.summary);
+      return finalize({ awaitingRecruiterDecision: false, completed: true });
+    }
+
+    if (nodeId === 'recruiter_decision') {
+      const hasApproved = Boolean(evt.details?.hasApproved);
+      const hasRejected = Boolean(evt.details?.hasRejected);
+      if (evt.details?.approvedCount !== undefined) counts.approved = Number(evt.details.approvedCount);
+      if (evt.details?.rejectedCount !== undefined) counts.rejected = Number(evt.details.rejectedCount);
+      markNodeCompleted('human_recruiter_review');
+      edges.e_human_rdec = { ...edges.e_human_rdec, status: 'completed', progress: 100 };
+      markNodeCompleted('recruiter_decision', evt.summary);
+      edges.e_rdec_sched = hasApproved
+        ? { id: 'e_rdec_sched', status: 'flowing', progress: 35 }
+        : { id: 'e_rdec_sched', status: 'skipped', progress: 0 };
+      edges.e_rdec_comm = hasRejected
+        ? { id: 'e_rdec_comm', status: 'flowing', progress: 35 }
+        : { id: 'e_rdec_comm', status: 'skipped', progress: 0 };
+      if (!hasApproved) {
+        nodes.interview_scheduling = { ...nodes.interview_scheduling, status: 'skipped', progress: 0 };
+        nodes.slot_confirmed_gate = { ...nodes.slot_confirmed_gate, status: 'skipped', progress: 0 };
+        nodes.request_new_availability = { ...nodes.request_new_availability, status: 'skipped', progress: 0 };
+        edges.e_sched_slot = { id: 'e_sched_slot', status: 'skipped', progress: 0 };
+        edges.e_slot_req = { id: 'e_slot_req', status: 'skipped', progress: 0 };
+        edges.e_req_sched = { id: 'e_req_sched', status: 'skipped', progress: 0 };
+        edges.e_slot_comm = { id: 'e_slot_comm', status: 'skipped', progress: 0 };
+      }
+      return finalize({
+        awaitingRecruiterDecision: false,
+        lastDecisionBranch: hasApproved ? 'approve' : 'reject',
+      });
+    }
+
+    if (nodeId === 'interview_scheduling') {
+      if (evt.details?.scheduled_count !== undefined) counts.slotConfirmed = Number(evt.details.scheduled_count);
+      if (evt.details?.needs_new_slot_count !== undefined) counts.slotNeedsNew = Number(evt.details.needs_new_slot_count);
+      markNodeCompleted('interview_scheduling', evt.summary);
+      edges.e_sched_slot = { id: 'e_sched_slot', status: 'flowing', progress: 45 };
+      markNodeCompleted('slot_confirmed_gate');
+      edges.e_slot_req = { id: 'e_slot_req', status: 'skipped', progress: 0 };
+      edges.e_req_sched = { id: 'e_req_sched', status: 'skipped', progress: 0 };
+      nodes.request_new_availability = { ...nodes.request_new_availability, status: 'skipped', progress: 0 };
+      edges.e_slot_comm = { id: 'e_slot_comm', status: 'flowing', progress: 35 };
+      return finalize({ awaitingRecruiterDecision: false });
+    }
+
+    if (nodeId === 'request_new_availability') {
+      markNodeCompleted('slot_confirmed_gate');
+      edges.e_slot_req = { id: 'e_slot_req', status: 'completed', progress: 100 };
+      markNodeCompleted('request_new_availability', evt.summary);
+      edges.e_req_sched = { id: 'e_req_sched', status: 'flowing', progress: 45 };
+      return finalize({ rescheduleLoopCompleted: true });
     }
 
     markNodeCompleted(nodeId, evt.summary);
     flowOutgoingFrom(nodeId);
-    return { ...state, branchConfig, nodes, edges };
+    return finalize();
+  }
+
+  if (evtType === 'workflow_status' && evt.status === 'awaiting_slot_confirmation') {
+    nodes.slot_confirmed_gate = {
+      ...nodes.slot_confirmed_gate,
+      status: 'paused_human',
+      progress: 100,
+    };
+    edges.e_sched_slot = { ...edges.e_sched_slot, status: 'completed', progress: 100 };
+    return finalize({ awaitingRecruiterDecision: false, awaitingSlotConfirmation: true });
   }
 
   return state;

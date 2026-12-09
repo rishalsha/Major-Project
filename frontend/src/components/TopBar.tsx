@@ -1,4 +1,4 @@
-import { LogIn, LogOut, Menu, Plus } from 'lucide-react';
+import { Loader2, LogIn, LogOut, Menu, Plus } from 'lucide-react';
 import { BackendUser } from '../api/hireiqApi';
 import { JobPosting, NavSection } from '../types/hireiq';
 
@@ -7,6 +7,8 @@ interface TopBarProps {
   activeJob: JobPosting | null;
   backendHealthy: boolean;
   currentUser: BackendUser | null;
+  liveStreamingJobTitle?: string | null;
+  onOpenLiveWorkflow?: () => void;
   onOpenAuth: () => void;
   onLogout: () => void;
   onOpenNewRun: () => void;
@@ -26,6 +28,8 @@ export function TopBar({
   activeJob,
   backendHealthy,
   currentUser,
+  liveStreamingJobTitle,
+  onOpenLiveWorkflow,
   onOpenAuth,
   onLogout,
   onOpenNewRun,
@@ -61,6 +65,16 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-3 shrink-0">
+        {liveStreamingJobTitle && activeSection !== 'workflow' && onOpenLiveWorkflow && (
+          <button
+            type="button"
+            onClick={onOpenLiveWorkflow}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 hover:bg-blue-100 transition-colors whitespace-nowrap"
+          >
+            <Loader2 className="h-3 w-3 animate-spin text-blue-700" />
+            <span className="max-w-[160px] truncate">Running: {liveStreamingJobTitle}</span>
+          </button>
+        )}
         <span
           className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
             backendHealthy && currentUser

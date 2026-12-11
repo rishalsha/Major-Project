@@ -78,7 +78,7 @@ export function JobsView({
         <div
           role="group"
           aria-label="Filter jobs by status"
-          className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
+          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start w-full md:w-auto"
         >
           {(
             [
@@ -191,7 +191,15 @@ export function JobsView({
                       </div>
                       <div>
                         <div className="text-xs text-slate-500">Fairness Pass</div>
-                        <div className="mt-0.5 font-mono text-lg font-bold text-emerald-700 tabular-nums">
+                        <div
+                          className={`mt-0.5 font-mono text-lg font-bold tabular-nums ${
+                            job.fairnessPassRate >= 80
+                              ? 'text-emerald-700'
+                              : job.fairnessPassRate >= 50
+                                ? 'text-amber-700'
+                                : 'text-rose-700'
+                          }`}
+                        >
                           {job.fairnessPassRate}%
                         </div>
                       </div>

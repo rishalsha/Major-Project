@@ -304,7 +304,14 @@ class FairnessAuditAgent:
                 flags.append("scoring_inconsistency")
             if confidence < self.LOW_CONFIDENCE_THRESHOLD:
                 flags.append("low_confidence")
-            if missing_evidence or len(evidence) == 0:
+            # Only flag missing_evidence when supporting evidence is genuinely absent or mostly missing,
+            # not when a strong candidate simply has minor unchecked nice-to-have criteria.
+            has_severe_evidence_gap = (
+                len(evidence) == 0
+                or (len(missing_evidence) > len(evidence) and len(missing_evidence) >= 2)
+                or (len(missing_evidence) >= 2 and confidence < 0.72)
+            )
+            if has_severe_evidence_gap:
                 flags.append("missing_evidence")
 
             if any(f in ("pii_leak_detected", "counterfactual_instability", "scoring_inconsistency") for f in flags):

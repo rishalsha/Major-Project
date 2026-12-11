@@ -120,13 +120,24 @@ class CommunicationAgent:
             return None
 
     def _load_email_templates(self) -> Dict:
-        """Load email templates"""
-        try:
-            with open("config/email_templates.json", "r") as f:
-                return json.load(f)
-        except FileNotFoundError:
-            print("⚠️ Email templates not found, using defaults")
-            return self._get_default_templates()
+        """Load email templates from CWD or project config directory."""
+        candidates = [
+            "config/email_templates.json",
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                "config",
+                "email_templates.json",
+            ),
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception:
+                    pass
+        print("⚠️ Email templates not found, using defaults")
+        return self._get_default_templates()
     
     def _get_default_templates(self) -> Dict:
         """Default email templates"""
@@ -137,7 +148,7 @@ class CommunicationAgent:
             },
             "online": {
                 "subject": "Interview Confirmed: {job_title} at {company_name}",
-                "body": "Dear {candidate_name},\n\nYour online interview has been scheduled.\n\n**Interview Details:**\n- Position: {job_title}\n- Date: {interview_date}\n- Time: {interview_time}\n- Duration: {duration_minutes} minutes\n- Join Link: {meeting_link}\n- Interview Panel: {panel_members}\n\n**To Join:**\n1. Click link at scheduled time: {meeting_link}\n2. Test audio/video beforehand\n3. Join 5 minutes early\n\n**Preparation:**\n1. Review job description\n2. Have resume ready\n3. Stable internet connection\n\n**Reschedule:** Contact us 24 hours before.\n\nBest regards,\n{company_name} Hiring Team\n\n---\nAutomated message - Do not reply"
+                "body": "Dear {candidate_name},\n\nYour online interview has been scheduled.\n\n**Interview Details:**\n- Position: {job_title}\n- Date: {interview_date}\n- Time: {interview_time}\n- Duration: {duration_minutes} minutes\n- Mode: {meeting_platform}\n- Join Link: {meeting_link}\n- Interview Panel: {panel_members}\n\n**To Join:**\n1. Click link at scheduled time: {meeting_link}\n2. Test audio/video beforehand\n3. Join 5 minutes early\n\n**Preparation:**\n1. Review job description\n2. Have resume ready\n3. Stable internet connection\n\n**Reschedule:** Contact us 24 hours before.\n\nBest regards,\n{company_name} Hiring Team\n\n---\nAutomated message - Do not reply"
             },
             "rejected": {
                 "subject": "Application Update: {job_title} at {company_name}",
@@ -412,8 +423,17 @@ class CommunicationAgent:
                               job_title: str = "Position") -> Dict:
         """Prepare email subject and body"""
         
-        # Get Google Meet link
+        # Get video meeting link and derive truthful meeting platform label
         meeting_link = interview.get("meeting_link", "")
+        lower_link = meeting_link.lower()
+        if "meet.google.com" in lower_link:
+            meeting_platform = "Google Meet"
+        elif "meet.jit.si" in lower_link:
+            meeting_platform = "Jitsi Meet"
+        elif interview_mode == "online":
+            meeting_platform = "Online Video Interview"
+        else:
+            meeting_platform = "In-Person Interview"
         
         # Prepare location details
         location_details = location or "Details will be shared separately"
@@ -427,18 +447,20 @@ class CommunicationAgent:
         )
         
         # Format body
-        body = template["body"].format(
-            candidate_name=interview.get("candidate_name", "Candidate"),
-            job_title=job_title,
-            interview_date=interview.get("interview_date", "Date"),
-            interview_time=interview.get("interview_time", "Time"),
-            duration_minutes=interview.get("duration_minutes", 60),
-            location=location or "To be determined",
-            location_details=location_details,
-            meeting_link=meeting_link,
-            panel_members=panel_members,
-            company_name=company_name
-        )
+        format_vars = {
+            "candidate_name": interview.get("candidate_name", "Candidate"),
+            "job_title": job_title,
+            "interview_date": interview.get("interview_date", "Date"),
+            "interview_time": interview.get("interview_time", "Time"),
+            "duration_minutes": interview.get("duration_minutes", 60),
+            "location": location or "To be determined",
+            "location_details": location_details,
+            "meeting_link": meeting_link,
+            "meeting_platform": meeting_platform,
+            "panel_members": panel_members,
+            "company_name": company_name,
+        }
+        body = template["body"].format(**format_vars)
         
         return {
             "subject": subject,

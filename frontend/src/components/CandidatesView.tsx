@@ -272,7 +272,7 @@ export function CandidatesView({
         <div
           role="group"
           aria-label="Filter candidates by review queue or decision status"
-          className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start overflow-x-auto max-w-full"
+          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start w-full md:w-auto"
         >
           {(
             [
@@ -578,23 +578,21 @@ export function CandidatesView({
                             ) : (
                               <span className="text-emerald-700">Fairness pass</span>
                             )}
-                            <span className="text-slate-300" aria-hidden="true">
-                              ·
-                            </span>
-                            {cand.decision === 'approved' && (
-                              <span className="font-semibold text-emerald-700">Approved</span>
-                            )}
-                            {cand.decision === 'rejected' && (
-                              <span className="font-semibold text-rose-700">Rejected</span>
-                            )}
-                            {isPending && stagedChoice === 'approved' && (
-                              <span className="font-semibold text-emerald-700">Selected (✓)</span>
-                            )}
-                            {isPending && stagedChoice === 'rejected' && (
-                              <span className="font-semibold text-rose-700">Rejected (✗)</span>
-                            )}
-                            {isPending && !stagedChoice && (
-                              <span className="text-slate-400">Unticked (Reject)</span>
+                            {isPending && (
+                              <>
+                                <span className="text-slate-300" aria-hidden="true">
+                                  ·
+                                </span>
+                                {stagedChoice === 'approved' && (
+                                  <span className="font-semibold text-emerald-700">Selected (✓)</span>
+                                )}
+                                {stagedChoice === 'rejected' && (
+                                  <span className="font-semibold text-rose-700">Rejected (✗)</span>
+                                )}
+                                {!stagedChoice && (
+                                  <span className="text-slate-400">Unticked (Reject)</span>
+                                )}
+                              </>
                             )}
                           </div>
                         </button>
@@ -744,14 +742,23 @@ export function CandidatesView({
                     <span aria-hidden="true">·</span>
                     <span>{selectedCandidate.yearsExperience} yrs experience</span>
                     <span aria-hidden="true">·</span>
-                    <span>{selectedCandidate.location}</span>
+                    <span>
+                      {anonymizedPreview
+                        ? '[LOCATION REDACTED]'
+                        : selectedCandidate.location || 'Location not listed'}
+                    </span>
                   </div>
 
                   <h2 className="font-display text-2xl font-bold text-slate-900 mt-1">
                     {displayName(selectedCandidate)}
                   </h2>
                   <p className="text-sm text-slate-600 mt-0.5">
-                    {selectedCandidate.currentRole} · {selectedCandidate.education}
+                    {selectedCandidate.currentRole}
+                    {anonymizedPreview
+                      ? ' · [EDUCATION REDACTED]'
+                      : selectedCandidate.education
+                        ? ` · ${selectedCandidate.education}`
+                        : ''}
                   </p>
                   {!anonymizedPreview && (
                     <p className="text-xs font-mono text-slate-500 mt-1">

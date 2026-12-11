@@ -36,27 +36,27 @@ export function TopBar({
   onOpenMobileMenu,
 }: TopBarProps) {
   return (
-    <header className="sticky top-0 z-30 h-16 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
-      <div className="flex items-center gap-3 min-w-0">
+    <header className="sticky top-0 z-30 h-16 bg-white/95 backdrop-blur border-b border-slate-200 px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-4">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
         <button
           type="button"
           onClick={onOpenMobileMenu}
           aria-label="Open navigation menu"
-          className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-lg focus-visible:outline-2 focus-visible:outline-blue-600"
+          className="lg:hidden p-2 -ml-1 text-slate-600 hover:text-slate-900 rounded-lg shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
         >
           <Menu className="h-5 w-5" />
         </button>
 
-        <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
-          <span className="font-medium text-slate-500 whitespace-nowrap shrink-0">
+        <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm min-w-0 flex-1">
+          <span className="font-medium text-slate-500 truncate">
             {SECTION_LABELS[activeSection]}
           </span>
           {(activeSection === 'workflow' || activeSection === 'candidates') && activeJob && (
             <>
-              <span className="text-slate-300" aria-hidden="true">
+              <span className="hidden sm:inline text-slate-300" aria-hidden="true">
                 /
               </span>
-              <span className="font-semibold text-slate-900 truncate">
+              <span className="hidden sm:inline font-semibold text-slate-900 truncate">
                 {activeJob.title}
               </span>
             </>
@@ -64,7 +64,7 @@ export function TopBar({
         </nav>
       </div>
 
-      <div className="flex items-center gap-3 shrink-0">
+      <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
         {liveStreamingJobTitle && activeSection !== 'workflow' && onOpenLiveWorkflow && (
           <button
             type="button"
@@ -104,7 +104,8 @@ export function TopBar({
           <button
             type="button"
             onClick={onLogout}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+            aria-label="Sign out"
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
           >
             <LogOut className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Sign Out</span>
@@ -113,7 +114,8 @@ export function TopBar({
           <button
             type="button"
             onClick={onOpenAuth}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+            aria-label="Sign in"
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
           >
             <LogIn className="h-3.5 w-3.5" />
             <span>Sign In</span>
@@ -123,10 +125,11 @@ export function TopBar({
         <button
           type="button"
           onClick={onOpenNewRun}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+          className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
         >
           <Plus className="h-4 w-4 shrink-0" />
-          <span>New Hiring Run</span>
+          <span className="hidden sm:inline">New Hiring Run</span>
+          <span className="sm:hidden">New Run</span>
         </button>
       </div>
     </header>

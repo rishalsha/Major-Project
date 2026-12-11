@@ -71,7 +71,11 @@ export function AuthModal({
               <h2 id="auth-modal-title" className="font-display text-base font-bold text-slate-900">
                 {mode === 'login' ? 'Sign In to HireIQ' : 'Create Recruiter Account'}
               </h2>
-              <p className="text-xs text-slate-500">Sign in required to access HireIQ workspace</p>
+              <p className="text-xs text-slate-500">
+                {mode === 'login'
+                  ? 'Sign in required to access HireIQ workspace'
+                  : 'Create your recruiter account to start running workflows'}
+              </p>
             </div>
           </div>
           {!required && onClose && (
@@ -105,6 +109,8 @@ export function AuthModal({
               type="button"
               onClick={() => {
                 setMode('login');
+                if (!username) setUsername('admin');
+                if (!password) setPassword('admin123');
                 setError(null);
               }}
               className={`flex-1 py-1.5 rounded-md transition-colors ${
@@ -187,7 +193,7 @@ export function AuthModal({
             />
           </div>
 
-          {mode === 'login' && (
+          {mode === 'login' && username === 'admin' && password === 'admin123' && (
             <div className="flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
               <ShieldCheck className="h-4 w-4 text-blue-700 shrink-0" />
               <span>Default seeded admin credentials are pre-filled (admin / admin123).</span>

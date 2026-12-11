@@ -146,9 +146,9 @@ export const WORKFLOW_NODES: WorkflowNodeDefinition[] = [
     kind: 'agent',
     agentNumber: 3,
     x: 696,
-    y: 230,
+    y: 222,
     width: 176,
-    height: 74,
+    height: 92,
     durationTicks: 8,
     stateKeys: ['verified_claims', 'source_attestations', 'clarifications'],
   },
@@ -461,7 +461,7 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'candidate_ranking',
     phase: 1,
     waypoints: [
-      { x: 784, y: 304 },
+      { x: 784, y: 314 },
       { x: 784, y: 344 },
     ],
     durationTicks: 5,
@@ -472,7 +472,7 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'candidate_ranking',
     phase: 1,
     label: 'NO',
-    labelPos: { x: 1024, y: 334 },
+    labelPos: { x: 1026, y: 348 },
     branchKey: 'verify_no',
     waypoints: [
       { x: 1008, y: 310 },
@@ -628,13 +628,13 @@ export const WORKFLOW_EDGES: WorkflowEdgeDefinition[] = [
     to: 'communication_agent',
     phase: 2,
     label: 'REJECT / HOLD',
-    labelPos: { x: 705, y: 672 },
+    labelPos: { x: 724, y: 650 },
     branchKey: 'reject',
     waypoints: [
       { x: 641, y: 611 },
-      { x: 703, y: 611 },
-      { x: 703, y: 835 },
-      { x: 767, y: 835 },
+      { x: 678, y: 611 },
+      { x: 678, y: 816 },
+      { x: 767, y: 816 },
     ],
     durationTicks: 7,
   },
@@ -1371,6 +1371,13 @@ export function settlePhase2WorkflowState(
   const nodes = { ...state.nodes };
   const edges = { ...state.edges };
 
+  if (nodes.manual_review_queue.status === 'flagged') {
+    nodes.manual_review_queue = {
+      ...nodes.manual_review_queue,
+      status: 'completed',
+      progress: 100,
+    };
+  }
   nodes.human_recruiter_review = {
     ...nodes.human_recruiter_review,
     status: 'completed',
@@ -1528,8 +1535,15 @@ export function applySplitBranchVisibility(
     const qGateDone = nodes.quality_gate?.status === 'completed' || nodes.human_recruiter_review?.status !== 'idle';
     if (qGateDone) {
       if (counts.flagged > 0) {
+        const reviewResolved =
+          nodes.human_recruiter_review?.status === 'completed' ||
+          nodes.dashboard_output?.status === 'completed';
         edges.e_qgate_manual = { ...edges.e_qgate_manual, status: 'completed', progress: 100 };
-        nodes.manual_review_queue = { ...nodes.manual_review_queue, status: 'flagged', progress: 100 };
+        nodes.manual_review_queue = {
+          ...nodes.manual_review_queue,
+          status: reviewResolved ? 'completed' : 'flagged',
+          progress: 100,
+        };
         edges.e_manual_human = { ...edges.e_manual_human, status: 'completed', progress: 100 };
       }
       if (counts.fairnessPass > 0) {

@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SEED_CANDIDATES, SEED_JOBS } from '../data/seedData';
+import { mapAuditLog } from '../api/mappers';
 import {
+  WORKFLOW_EDGES,
+  WORKFLOW_NODE_MAP,
   advanceLiveFlowTick,
   advanceWorkflowTick,
   applyLiveWorkflowEvent,
@@ -332,4 +335,60 @@ test('simultaneous dual-branch split highlights both active paths and exact per-
   assert.equal(state.edges.e_slot_req.countLabel, '1/4');
   assert.notEqual(state.edges.e_req_sched.status, 'skipped');
   assert.equal(state.edges.e_req_sched.countLabel, '1/4');
+});
+
+test('completed Phase 2 resolves manual_review_queue badge, fixes SVG layout clearance, and formats audit logs without raw JSON', () => {
+  assert.ok(WORKFLOW_NODE_MAP.background_verification.height >= 90);
+  const rejectEdge = WORKFLOW_EDGES.find((e) => e.id === 'e_rdec_comm');
+  assert.ok(rejectEdge && rejectEdge.labelPos);
+  // Ensure REJECT / HOLD label sits clear of the vertical waypoint stroke x
+  const verticalStrokeX = rejectEdge.waypoints[1].x;
+  assert.ok(Math.abs(rejectEdge.labelPos.x - verticalStrokeX) >= 35);
+
+  let state = createInitialWorkflowState('run-settle-manual', {
+    verificationNeeded: false,
+    qualityGateFlagged: true,
+    slotRequiresReschedule: false,
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'sync_join',
+    event_type: 'node_completed',
+    details: { total: 4, validated_count: 4, bg_yes_count: 0, bg_no_count: 4 },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'candidate_ranking',
+    event_type: 'node_completed',
+    details: { total_ranked: 4 },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'fairness_audit',
+    event_type: 'node_completed',
+    details: { flagged_count: 1, passed_count: 3 },
+  });
+  state = applyLiveWorkflowEvent(state, {
+    node_id: 'human_recruiter_review',
+    event_type: 'node_completed',
+    details: { total_ranked: 4 },
+  });
+  assert.equal(state.nodes.manual_review_queue.status, 'flagged');
+
+  const settled = settlePhase2WorkflowState(state, {
+    hasApproved: true,
+    hasRejected: true,
+    approvedCount: 2,
+    rejectedCount: 2,
+  });
+  assert.equal(settled.completed, true);
+  assert.equal(settled.nodes.manual_review_queue.status, 'completed');
+
+  const mappedAudit = mapAuditLog({
+    id: 42,
+    session_id: 1,
+    stage: 'fairness_audit',
+    event_type: 'fairness_audit_completed',
+    actor: 'fairness_auditor',
+    details: { overall_gate: 'PASS', flags: ['missing_evidence'], flagged_count: 1 },
+  });
+  assert.equal(mappedAudit.details.includes('{'), false);
+  assert.match(mappedAudit.details, /Missing Evidence/);
 });

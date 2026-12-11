@@ -39,12 +39,26 @@ export function DashboardView({
       ? Math.round(jobs.reduce((sum, j) => sum + j.fairnessPassRate, 0) / jobs.length)
       : null;
 
+  const fairnessToneClass = (rate: number | null) =>
+    rate === null
+      ? 'text-slate-500'
+      : rate >= 80
+        ? 'text-emerald-700'
+        : rate >= 50
+          ? 'text-amber-700'
+          : 'text-rose-700';
+
   const completedNodesCount = activeWorkflow
     ? Object.values(activeWorkflow.nodes).filter(
         (n) => n.status === 'completed' || n.status === 'flagged'
       ).length
     : 0;
-  const totalNodesCount = activeWorkflow ? Object.keys(activeWorkflow.nodes).length : 22;
+  const totalNodesCount = activeWorkflow
+    ? Math.max(
+        1,
+        Object.values(activeWorkflow.nodes).filter((n) => n.status !== 'skipped').length
+      )
+    : 22;
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
@@ -107,8 +121,12 @@ export function DashboardView({
             <span className="font-display text-3xl font-bold text-slate-900 tabular-nums">
               {avgFairnessRate === null ? '—' : `${avgFairnessRate}%`}
             </span>
-            <span className="text-xs font-mono text-emerald-700 font-medium">
-              {avgFairnessRate === null ? 'No runs yet' : 'Pass rate'}
+            <span className={`text-xs font-mono font-medium ${fairnessToneClass(avgFairnessRate)}`}>
+              {avgFairnessRate === null
+                ? 'No runs yet'
+                : avgFairnessRate >= 80
+                  ? 'Pass rate'
+                  : 'Needs review'}
             </span>
           </div>
           <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-500">
@@ -191,7 +209,11 @@ export function DashboardView({
                       <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
                         {job.validResumesCount}/{job.uploadedResumesCount}
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono text-xs text-emerald-700 font-medium tabular-nums">
+                      <td
+                        className={`py-3.5 px-4 text-right font-mono text-xs font-medium tabular-nums ${fairnessToneClass(
+                          job.fairnessPassRate
+                        )}`}
+                      >
                         {job.fairnessPassRate}%
                       </td>
                       <td className="py-3.5 px-4 text-xs">

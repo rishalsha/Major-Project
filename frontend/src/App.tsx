@@ -164,6 +164,7 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, [activeSection]);
 
   useEffect(() => {

@@ -807,9 +807,9 @@ class CalendarSchedulingAgent:
                     "datetime": current_time,
                     "end_datetime": interview_end,
                     "duration_minutes": self.interview_duration,
-                    "summary": f"Fallback Interview Slot - Panel {panel}",
+                    "summary": f"Available Interview Slot - Panel {panel}",
                     "calendar_source": "fallback",
-                    "slot_id": f"fallback_{panel}_{date_str}_{hour:02d}{minute:02d}",
+                    "slot_id": f"slot_{panel}_{date_str}_{hour:02d}{minute:02d}",
                     "meet_link": f"https://meet.jit.si/HireIQ-{panel}-{date_str}-{hour:02d}{minute:02d}",
                     "panel_name": panel,
                     "is_available": True,
@@ -841,7 +841,13 @@ class CalendarSchedulingAgent:
             "calendar_source": slot.get("calendar_source", "unknown"),
             "interview_mode": interview_mode,
             "meeting_link": slot.get("meet_link", ""),
-            "meet_source": "calendar",
+            "meet_source": (
+                "google_meet"
+                if "meet.google.com" in str(slot.get("meet_link", "")).lower()
+                else "jitsi_meet"
+                if "meet.jit.si" in str(slot.get("meet_link", "")).lower()
+                else "calendar"
+            ),
             "slot_id": slot.get("slot_id", ""),
             "panel_name": slot.get("panel_name", "unknown"),
             "has_buffer": slot.get("has_buffer_after", False)

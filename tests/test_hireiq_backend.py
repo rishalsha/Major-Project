@@ -1594,3 +1594,87 @@ def test_inbound_reply_calendar_settings_background_phase2_and_llm_fairness(isol
     assert audit_res["scoring_method"] == "llm_counterfactual"
     assert audit_res["audited_candidates"][0]["counterfactual_test"]["scoring_method"] == "llm_counterfactual"
     assert audit_res["overall_gate"] == "PASS"
+
+
+def test_fairness_does_not_overflag_minor_missing_evidence_and_truthful_meeting_mode():
+    from src.agents.fairness_auditor import FairnessAuditAgent
+    from src.agents.communication_agent import CommunicationAgent
+
+    auditor = FairnessAuditAgent(use_llm=False)
+    ranking_results = {
+        "ranking_report": {
+            "ranked_candidates": [
+                {
+                    "candidate_uid": "CAND-STRONG",
+                    "name": "CAND-STRONG",
+                    "rank": 1,
+                    "comprehensive_score": 8.2,
+                    "semantic_scores": {"resume": 8.4, "skills_semantic": 8.0, "experience_semantic": 8.0, "verification": 0.0},
+                    "evidence": [
+                        {"criterion": "Python", "quote": "5 years Python"},
+                        {"criterion": "FastAPI", "quote": "Built REST microservices"},
+                        {"criterion": "SQL", "quote": "PostgreSQL optimization"},
+                    ],
+                    "missing_evidence": ["GraphQL"],
+                    "confidence_score": 0.84,
+                },
+                {
+                    "candidate_uid": "CAND-EMPTY",
+                    "name": "CAND-EMPTY",
+                    "rank": 2,
+                    "comprehensive_score": 4.5,
+                    "semantic_scores": {"resume": 4.5, "skills_semantic": 4.5, "experience_semantic": 4.5, "verification": 0.0},
+                    "evidence": [],
+                    "missing_evidence": ["Python"],
+                    "confidence_score": 0.45,
+                },
+            ]
+        }
+    }
+    report = auditor.audit(
+        ranking_results=ranking_results,
+        anonymized_candidates=[
+            {"candidate_uid": "CAND-STRONG", "anonymized_text": "Python FastAPI SQL experience", "anonymization_verified": True},
+            {"candidate_uid": "CAND-EMPTY", "anonymized_text": "General coursework", "anonymization_verified": True},
+        ],
+        screening_results={"eligible_candidates": []},
+        jd_analysis={"scoring_weights": {"resume": 0.35, "skills": 0.25, "experience": 0.20, "verification": 0.20}},
+    )
+
+    by_uid = {c["candidate_uid"]: c for c in report["audited_candidates"]}
+    assert by_uid["CAND-STRONG"]["gate_status"] == "PASS"
+    assert by_uid["CAND-STRONG"]["flags"] == []
+    assert by_uid["CAND-EMPTY"]["gate_status"] == "FLAG / LOW CONFIDENCE"
+    assert "missing_evidence" in by_uid["CAND-EMPTY"]["flags"]
+
+    comm = CommunicationAgent()
+    jitsi_email = comm._prepare_email_content(
+        template=comm.templates["online"],
+        interview={
+            "candidate_name": "Alice",
+            "interview_date": "2026-12-15",
+            "interview_time": "10:00 AM",
+            "duration_minutes": 60,
+            "meeting_link": "https://meet.jit.si/HireIQ-PanelA-20261215-1000",
+        },
+        interview_mode="online",
+        job_title="Backend Engineer",
+        company_name="HireIQ",
+    )
+    assert "Mode: Jitsi Meet" in jitsi_email["body"]
+    assert "Mode: Google Meet" not in jitsi_email["body"]
+
+    gmeet_email = comm._prepare_email_content(
+        template=comm.templates["online"],
+        interview={
+            "candidate_name": "Bob",
+            "interview_date": "2026-12-15",
+            "interview_time": "11:00 AM",
+            "duration_minutes": 60,
+            "meeting_link": "https://meet.google.com/abc-defg-hij",
+        },
+        interview_mode="online",
+        job_title="Backend Engineer",
+        company_name="HireIQ",
+    )
+    assert "Mode: Google Meet" in gmeet_email["body"]

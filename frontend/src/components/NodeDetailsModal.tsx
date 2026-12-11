@@ -60,11 +60,26 @@ function formatKeyLabel(key: string): string {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+const READABLE_TOKEN_MAP: Record<string, string> = {
+  missing_evidence: 'Missing Evidence',
+  low_confidence: 'Low Confidence',
+  pii_leak_detected: 'PII Leak Detected',
+  counterfactual_instability: 'Counterfactual Instability',
+  scoring_inconsistency: 'Scoring Inconsistency',
+  rank_inversion: 'Rank Inversion',
+  pending_manual_review: 'Pending Manual Review',
+  approved_for_human_review: 'Cleared for Human Review',
+  cleared_for_human_review: 'Cleared for Human Review',
+  rejected_in_manual_review: 'Rejected in Manual Review',
+};
+
 function formatScalarValue(val: unknown): string {
   if (val === null || val === undefined || val === '') return '—';
   if (typeof val === 'boolean') return val ? 'Yes' : 'No';
   if (typeof val === 'number') return String(val);
-  return String(val);
+  const str = String(val);
+  if (READABLE_TOKEN_MAP[str]) return READABLE_TOKEN_MAP[str];
+  return str;
 }
 
 function renderStructuredValue(val: unknown): React.ReactNode {
@@ -106,9 +121,15 @@ function renderStructuredValue(val: unknown): React.ReactNode {
                       {formatKeyLabel(k)}:
                     </span>
                     <span className="text-slate-900 break-words min-w-0">
-                      {Array.isArray(v) || (typeof v === 'object' && v !== null)
-                        ? JSON.stringify(v)
-                        : formatScalarValue(v)}
+                      {Array.isArray(v)
+                        ? v.length === 0
+                          ? 'None'
+                          : v.map((sub) => (typeof sub === 'object' && sub !== null ? Object.entries(sub as Record<string, unknown>).map(([sk, sv]) => `${formatKeyLabel(sk)}: ${formatScalarValue(sv)}`).join(', ') : formatScalarValue(sub))).join(', ')
+                        : typeof v === 'object' && v !== null
+                          ? Object.entries(v as Record<string, unknown>)
+                              .map(([sk, sv]) => `${formatKeyLabel(sk)}: ${formatScalarValue(sv)}`)
+                              .join(' · ')
+                          : formatScalarValue(v)}
                     </span>
                   </div>
                 ))}
@@ -129,7 +150,15 @@ function renderStructuredValue(val: unknown): React.ReactNode {
         <div key={k} className="text-[11px] min-w-0">
           <span className="text-slate-500 font-medium">{formatKeyLabel(k)}: </span>
           <span className="font-mono text-slate-900 break-words">
-            {typeof v === 'object' && v !== null ? JSON.stringify(v) : formatScalarValue(v)}
+            {Array.isArray(v)
+              ? v.length === 0
+                ? 'None'
+                : v.map((sub) => formatScalarValue(sub)).join(', ')
+              : typeof v === 'object' && v !== null
+                ? Object.entries(v as Record<string, unknown>)
+                    .map(([sk, sv]) => `${formatKeyLabel(sk)}: ${formatScalarValue(sv)}`)
+                    .join(' · ')
+                : formatScalarValue(v)}
           </span>
         </div>
       ))}

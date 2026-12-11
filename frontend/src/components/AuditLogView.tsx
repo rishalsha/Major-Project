@@ -237,37 +237,70 @@ export function AuditLogView({ auditLogs, emails }: AuditLogViewProps) {
         </section>
       ) : (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
+          <div className="md:hidden divide-y divide-slate-100">
+            {filteredLogs.map((entry) => (
+              <div key={entry.id} className="p-4 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                    {entry.timestamp}
+                  </span>
+                  <span
+                    className={`font-semibold ${
+                      entry.outcome === 'Approved'
+                        ? 'text-emerald-700'
+                        : entry.outcome === 'Rejected'
+                          ? 'text-rose-700'
+                          : entry.outcome === 'Flagged'
+                            ? 'text-amber-700'
+                            : 'text-slate-600'
+                    }`}
+                  >
+                    {entry.outcome}
+                  </span>
+                </div>
+                <div className="font-semibold text-slate-900">
+                  {entry.agentOrActor} · <span className="font-normal text-slate-700">{entry.action}</span>
+                </div>
+                <div className="text-slate-600">
+                  {entry.jobTitle}
+                  {entry.candidateName ? ` · ${entry.candidateName}` : ''}
+                </div>
+                <div className="text-slate-500 break-words">{entry.details}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
+            <table className="w-full text-left border-collapse table-fixed">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                  <th className="py-3 px-6">Timestamp</th>
-                  <th className="py-3 px-4">Agent / Actor</th>
-                  <th className="py-3 px-4">Role & Candidate</th>
+                  <th className="py-3 px-4 w-36">Timestamp</th>
+                  <th className="py-3 px-4 w-36">Agent / Actor</th>
+                  <th className="py-3 px-4 w-44">Role & Candidate</th>
                   <th className="py-3 px-4">Action & Details</th>
-                  <th className="py-3 px-6 text-right">Outcome</th>
+                  <th className="py-3 px-4 w-24 text-right">Outcome</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {filteredLogs.map((entry) => (
-                  <tr key={entry.id} className="hover:bg-slate-50/70">
-                    <td className="py-3.5 px-6 font-mono text-xs text-slate-500 whitespace-nowrap tabular-nums">
+                  <tr key={entry.id} className="hover:bg-slate-50/70 align-top">
+                    <td className="py-3.5 px-4 font-mono text-xs text-slate-500 whitespace-nowrap tabular-nums">
                       {entry.timestamp}
                     </td>
-                    <td className="py-3.5 px-4 font-medium text-slate-900 whitespace-nowrap">
+                    <td className="py-3.5 px-4 font-medium text-slate-900 break-words">
                       {entry.agentOrActor}
                     </td>
-                    <td className="py-3.5 px-4">
+                    <td className="py-3.5 px-4 break-words">
                       <div className="text-xs font-medium text-slate-800">{entry.jobTitle}</div>
                       {entry.candidateName && (
                         <div className="text-xs text-slate-500">{entry.candidateName}</div>
                       )}
                     </td>
-                    <td className="py-3.5 px-4 max-w-md">
+                    <td className="py-3.5 px-4 break-words">
                       <div className="text-xs font-medium text-slate-900">{entry.action}</div>
-                      <div className="text-xs text-slate-500 mt-0.5">{entry.details}</div>
+                      <div className="text-xs text-slate-500 mt-0.5 break-words">{entry.details}</div>
                     </td>
-                    <td className="py-3.5 px-6 text-right text-xs font-semibold whitespace-nowrap">
+                    <td className="py-3.5 px-4 text-right text-xs font-semibold whitespace-nowrap">
                       <span
                         className={
                           entry.outcome === 'Approved'
@@ -311,6 +344,7 @@ export function AuditLogView({ auditLogs, emails }: AuditLogViewProps) {
               <button
                 type="button"
                 onClick={() => setSmtpModalOpen(false)}
+                aria-label="Close SMTP settings dialog"
                 className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
               >
                 <X className="h-4 w-4" />
@@ -544,6 +578,7 @@ export function AuditLogView({ auditLogs, emails }: AuditLogViewProps) {
               <button
                 type="button"
                 onClick={() => setCalendarModalOpen(false)}
+                aria-label="Close calendar settings dialog"
                 className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
               >
                 <X className="h-4 w-4" />

@@ -29,6 +29,7 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
   const [interviewMode, setInterviewMode] = useState<'online' | 'in_person'>('online');
   const [rawFiles, setRawFiles] = useState<Array<{ name: string; sizeKb: number; file?: File }>>([]);
   const [loadingSample, setLoadingSample] = useState(false);
+  const [sampleJdText, setSampleJdText] = useState<string | null>(null);
   const [parsingJdPdf, setParsingJdPdf] = useState(false);
   const [parsedJdInfo, setParsedJdInfo] = useState<{ filename: string; aiExtracted: boolean } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -66,11 +67,8 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
           file: f,
         }))
       );
-      if (!title.trim()) {
-        setTitle('Senior Full-Stack AI Engineer');
-      }
-      if (!description.trim() && sample.jobDescription) {
-        setDescription(sample.jobDescription);
+      if (sample.jobDescription) {
+        setSampleJdText(sample.jobDescription);
       }
     } catch (err: any) {
       setFormError(err?.message || 'Sign in to load real sample resumes from the backend.');
@@ -158,7 +156,7 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
     >
       <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div className="shrink-0 px-6 py-4 border-b border-slate-200 flex items-center justify-between">
           <div>
             <h2
               id="new-run-modal-title"
@@ -180,8 +178,9 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
           </button>
         </div>
 
-        {/* Form Body */}
-        <form onSubmit={handleSubmit} className="overflow-y-auto px-6 py-5 space-y-5">
+        {/* Form Body + Pinned Footer */}
+        <form onSubmit={handleSubmit} className="flex flex-col min-h-0 flex-1 overflow-hidden">
+          <div className="overflow-y-auto px-6 py-5 space-y-5 flex-1">
           {formError && (
             <div
               role="alert"
@@ -410,29 +409,46 @@ export function NewRunModal({ open, isSubmitting = false, onClose, onLaunchRun }
                 onChange={(e) => setInterviewMode(e.target.value as 'online' | 'in_person')}
                 className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
               >
-                <option value="online">Online (Google Meet)</option>
+                <option value="online">Online Video Interview</option>
                 <option value="in_person">In-Person</option>
               </select>
             </div>
           </div>
+          </div>
 
-          {/* Footer Buttons */}
-          <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-3">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={isSubmitting}
-              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={isSubmitting}
-              className="px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
-            >
-              {isSubmitting ? 'Preparing Workflow...' : 'Proceed to Workflow'}
-            </button>
+          {/* Sticky Footer Buttons */}
+          <div className="shrink-0 px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+            <div>
+              {sampleJdText && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!title.trim()) setTitle('Senior Full-Stack AI Engineer');
+                    setDescription(sampleJdText);
+                  }}
+                  className="text-xs font-semibold text-blue-700 hover:text-blue-800 underline underline-offset-2"
+                >
+                  Apply sample JD
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSubmitting}
+                className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
+              >
+                {isSubmitting ? 'Preparing Workflow...' : 'Proceed to Workflow'}
+              </button>
+            </div>
           </div>
         </form>
       </div>

@@ -245,7 +245,11 @@ export function mapSessionCandidates(session: any, jobId: string): Candidate[] {
       fairnessStatus: hasFlags ? 'flagged_manual_review' : 'pass',
       manualReviewStatus,
       fairnessNote: hasFlags
-        ? `Routed to Manual Review Queue: ${fairnessFlags.join(', ') || 'Low confidence / missing evidence'}.`
+        ? `Routed to Manual Review Queue: ${
+            fairnessFlags.length > 0
+              ? fairnessFlags.map(formatReadableFlag).join(', ')
+              : 'Low confidence / missing evidence'
+          }.`
         : 'Passed counterfactual perturbation, scoring consistency, and PII anonymization checks.',
       verificationStatus: verificationScore > 0 ? 'verified' : (claimMismatches.length > 0 ? 'clarification_needed' : 'not_required'),
       verificationSummary:
@@ -909,6 +913,52 @@ export function mapWorkflowRunState(job: JobPosting, candidates: Candidate[], se
   return wf;
 }
 
+const READABLE_FLAG_LABELS: Record<string, string> = {
+  missing_evidence: 'Missing Evidence',
+  low_confidence: 'Low Confidence',
+  pii_leak_detected: 'PII Leak Detected',
+  counterfactual_instability: 'Counterfactual Instability',
+  scoring_inconsistency: 'Scoring Inconsistency',
+  rank_inversion: 'Rank Inversion',
+};
+
+function formatReadableFlag(flag: string): string {
+  const clean = String(flag || '').trim();
+  if (READABLE_FLAG_LABELS[clean]) return READABLE_FLAG_LABELS[clean];
+  return clean
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatAuditDetailValue(v: unknown): string {
+  if (Array.isArray(v)) {
+    return v.map((item) => formatAuditDetailValue(item)).join(', ');
+  }
+  if (v && typeof v === 'object') {
+    return Object.entries(v as Record<string, unknown>)
+      .map(([sk, sv]) => `${formatReadableFlag(sk)}: ${formatAuditDetailValue(sv)}`)
+      .join(', ');
+  }
+  return String(v);
+}
+
+function formatAuditDetails(detailsObj: Record<string, any>): string {
+  const entries = Object.entries(detailsObj).filter(
+    ([, v]) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0)
+  );
+  if (entries.length === 0) return 'Recorded in SQLite audit log';
+  return entries
+    .map(([k, v]) => {
+      const valText = k === 'flags' || k === 'reason_flags'
+        ? Array.isArray(v)
+          ? v.map((f) => formatReadableFlag(String(f))).join(', ')
+          : formatReadableFlag(String(v))
+        : formatAuditDetailValue(v);
+      return `${formatReadableFlag(k)}: ${valText}`;
+    })
+    .join(' · ');
+}
+
 export function mapAuditLog(entry: any): AuditLogEntry {
   const detailsObj = entry.details || {};
   const eventType = String(entry.event_type || 'event');
@@ -930,7 +980,10 @@ export function mapAuditLog(entry: any): AuditLogEntry {
     action: eventType.replace(/_/g, ' '),
     candidateName: entry.candidate_uid || undefined,
     outcome,
-    details: Object.keys(detailsObj).length ? JSON.stringify(detailsObj) : 'Recorded in SQLite audit_logs',
+    details:
+      typeof detailsObj === 'object' && detailsObj !== null
+        ? formatAuditDetails(detailsObj)
+        : String(detailsObj || 'Recorded in SQLite audit log'),
   };
 }
 

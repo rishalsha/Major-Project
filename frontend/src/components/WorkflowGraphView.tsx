@@ -7,9 +7,12 @@ import {
   Globe,
   Loader2,
   MousePointerClick,
+  RotateCcw,
   ShieldCheck,
   UserCheck,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { NodeDetailsModal } from './NodeDetailsModal';
 import { SlotConfirmationModal } from './SlotConfirmationModal';
@@ -315,6 +318,10 @@ export function WorkflowGraphView({
   const [reviewModalKind, setReviewModalKind] = useState<'manual' | 'human' | null>(null);
   const [slotModalOpen, setSlotModalOpen] = useState(false);
   const [detailNodeId, setDetailNodeId] = useState<WorkflowNodeId | null>(null);
+  const [canvasZoom, setCanvasZoom] = useState(1);
+  const [isPanning, setIsPanning] = useState(false);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const panOriginRef = useRef<{ x: number; y: number; scrollLeft: number; scrollTop: number } | null>(null);
   const lastAutoPoppedJobRef = useRef<string | null>(null);
   const lastAutoPoppedSlotJobRef = useRef<string | null>(null);
 
@@ -430,6 +437,14 @@ export function WorkflowGraphView({
   const completedNodes = Object.values(workflow.nodes).filter(
     (n) => n.status === 'completed' || n.status === 'flagged'
   ).length;
+  const applicableNodesCount = Math.max(
+    1,
+    Object.values(workflow.nodes).filter((n) => n.status !== 'skipped').length
+  );
+  const pendingCandidatesCount = useMemo(
+    () => candidates.filter((c) => c.decision === 'pending').length,
+    [candidates]
+  );
   const flowingEdges = Object.values(workflow.edges).filter((e) => e.status === 'flowing');
   const anyFlowing = flowingEdges.length > 0;
 
@@ -438,8 +453,38 @@ export function WorkflowGraphView({
     const pathData = buildPathData(edge.waypoints);
     const strokeColor = getEdgeStrokeColor(edge, rt.status);
     const tip = getPointAlongWaypoints(edge.waypoints, rt.progress);
+    const midpoint = getPointAlongWaypoints(edge.waypoints, 50);
     const arrowPoints = getArrowPoints(edge.waypoints);
     const isActiveOrDone = rt.status === 'flowing' || rt.status === 'completed';
+    const fullEdgeLabel = edge.label
+      ? rt.countLabel
+        ? `${edge.label} · ${rt.countLabel}`
+        : edge.label
+      : null;
+    const pillFillColor =
+      rt.status === 'skipped'
+        ? '#f8fafc'
+        : edge.branchKey === 'reject'
+          ? '#fef2f2'
+          : edge.branchKey === 'quality_flag' || edge.branchKey === 'slot_no'
+            ? '#fffbeb'
+            : '#ffffff';
+    const pillStrokeColor =
+      rt.status === 'skipped'
+        ? '#e2e8f0'
+        : edge.branchKey === 'reject'
+          ? '#fecaca'
+          : edge.branchKey === 'quality_flag' || edge.branchKey === 'slot_no'
+            ? '#fde68a'
+            : '#cbd5e1';
+    const labelTextColor =
+      rt.status === 'skipped'
+        ? '#94a3b8'
+        : edge.branchKey === 'reject'
+          ? '#b91c1c'
+          : edge.branchKey === 'quality_flag' || edge.branchKey === 'slot_no'
+            ? '#b45309'
+            : '#1e3a8a';
 
     return (
       <g key={edge.id} data-testid={`edge-${edge.id}`} data-progress={rt.progress}>
@@ -499,30 +544,63 @@ export function WorkflowGraphView({
           fill={rt.progress >= 95 ? strokeColor : '#cbd5e1'}
         />
 
-        {/* Branch condition label (YES / NO / PASS / FLAG / APPROVE / REJECT) */}
-        {edge.label && edge.labelPos && (
-          <text
-            x={edge.labelPos.x}
-            y={edge.labelPos.y}
-            textAnchor="middle"
-            className="font-mono text-[10px] font-bold select-none"
-            paintOrder="stroke"
-            stroke="#f8fafc"
-            strokeWidth={5}
-            strokeLinejoin="round"
-            fill={
-              rt.status === 'skipped'
-                ? '#94a3b8'
-                : edge.branchKey === 'reject'
-                  ? '#b91c1c'
-                  : edge.branchKey === 'quality_flag' || edge.branchKey === 'slot_no'
-                    ? '#b45309'
-                    : '#1e3a8a'
-            }
-          >
-            {edge.label}
-          </text>
-        )}
+        {/* Branch condition label (YES / NO / PASS / FLAG / APPROVE / REJECT) inside an opaque halo pill */}
+        {fullEdgeLabel && edge.labelPos && (() => {
+          const pillW = Math.max(36, fullEdgeLabel.length * 6.2 + 14);
+          return (
+            <g transform={`translate(${edge.labelPos.x}, ${edge.labelPos.y - 3})`}>
+              <rect
+                x={-pillW / 2}
+                y={-9}
+                width={pillW}
+                height={16}
+                rx={5}
+                fill={pillFillColor}
+                fillOpacity={0.96}
+                stroke={pillStrokeColor}
+                strokeWidth={1}
+              />
+              <text
+                x={0}
+                y={2.5}
+                textAnchor="middle"
+                className="font-mono text-[9.5px] font-bold select-none"
+                fill={labelTextColor}
+              >
+                {fullEdgeLabel}
+              </text>
+            </g>
+          );
+        })()}
+
+        {/* Unlabeled active edge resume count badge */}
+        {!edge.label && rt.countLabel && isActiveOrDone && (() => {
+          const pillW = Math.max(30, rt.countLabel.length * 6.2 + 12);
+          return (
+            <g transform={`translate(${midpoint.x}, ${midpoint.y})`}>
+              <rect
+                x={-pillW / 2}
+                y={-8}
+                width={pillW}
+                height={16}
+                rx={5}
+                fill="#ffffff"
+                fillOpacity={0.95}
+                stroke="#bfdbfe"
+                strokeWidth={1}
+              />
+              <text
+                x={0}
+                y={3}
+                textAnchor="middle"
+                fill="#1d4ed8"
+                className="font-mono text-[9px] font-bold select-none"
+              >
+                {rt.countLabel}
+              </text>
+            </g>
+          );
+        })()}
 
         {/* Live % readout on actively flowing progress edge */}
         {rt.status === 'flowing' && rt.progress > 0 && rt.progress < 100 && (
@@ -581,6 +659,7 @@ export function WorkflowGraphView({
         rose: 'text-rose-900 bg-rose-100/80 border-rose-300',
         muted: 'text-slate-500 bg-white/70 border-slate-200',
       };
+      const clipId = `diamond-clip-${node.id}-${overridePos ? 'p2' : 'p1'}`;
       return (
         <g
           key={`${node.id}-${overridePos ? 'p2' : 'p1'}`}
@@ -596,6 +675,11 @@ export function WorkflowGraphView({
           }}
           className="cursor-pointer focus:outline-none"
         >
+          <defs>
+            <clipPath id={clipId}>
+              <polygon points={points} />
+            </clipPath>
+          </defs>
           {isSelected && (
             <polygon
               points={`${cx},${y - 4} ${x + node.width + 5},${cy} ${cx},${y + node.height + 4} ${x - 5},${cy}`}
@@ -611,27 +695,22 @@ export function WorkflowGraphView({
             stroke={palette.stroke}
             strokeWidth={rt.status === 'running' || rt.status === 'paused_human' ? 2.5 : 1.75}
           />
-          <foreignObject x={x + 14} y={y + 12} width={node.width - 28} height={node.height - 24}>
-            <div className="h-full flex flex-col items-center justify-center text-center leading-tight px-1 gap-1">
+          <foreignObject
+            x={x + 26}
+            y={y + 16}
+            width={node.width - 52}
+            height={node.height - 32}
+            clipPath={`url(#${clipId})`}
+          >
+            <div className="h-full flex flex-col items-center justify-center text-center leading-tight px-1 gap-0.5">
               <span
-                className="font-display text-[10.5px] font-bold px-2"
+                className="font-display text-[10px] font-bold leading-tight max-w-[100px]"
                 style={{ color: palette.titleColor }}
               >
                 {node.title}
               </span>
-              {decisionCounts.length > 0 ? (
-                <div className="flex flex-wrap items-center justify-center gap-1">
-                  {decisionCounts.map((dc) => (
-                    <span
-                      key={dc.label}
-                      className={`px-1.5 py-0.5 rounded border font-mono text-[8.5px] font-bold tabular-nums leading-none ${toneClass[dc.tone]}`}
-                    >
-                      {dc.label} {dc.countText}
-                    </span>
-                  ))}
-                </div>
-              ) : rt.status === 'paused_human' ? (
-                <span className="font-mono text-[9px] font-bold text-amber-800">
+              {rt.status === 'paused_human' ? (
+                <span className="font-mono text-[8.5px] font-bold text-amber-800">
                   ACTION NEEDED
                 </span>
               ) : rt.status === 'running' ? (
@@ -641,6 +720,25 @@ export function WorkflowGraphView({
               ) : null}
             </div>
           </foreignObject>
+          {decisionCounts.length > 0 && (
+            <foreignObject
+              x={x - 12}
+              y={y + node.height - 13}
+              width={node.width + 24}
+              height={22}
+            >
+              <div className="h-full flex items-center justify-center gap-1">
+                {decisionCounts.map((dc) => (
+                  <span
+                    key={dc.label}
+                    className={`px-1.5 py-0.5 rounded-full border font-mono text-[8px] font-bold tabular-nums leading-none shadow-xs whitespace-nowrap ${toneClass[dc.tone]}`}
+                  >
+                    {dc.label} {dc.countText}
+                  </span>
+                ))}
+              </div>
+            </foreignObject>
+          )}
         </g>
       );
     }
@@ -804,17 +902,17 @@ export function WorkflowGraphView({
           strokeWidth={rt.status === 'running' ? 2.5 : 1.75}
         />
 
-        <foreignObject x={x + 10} y={y + 6} width={node.width - 20} height={node.height - 12}>
+        <foreignObject x={x + 8} y={y + 5} width={node.width - 16} height={node.height - 10}>
           <div className="h-full flex flex-col justify-between text-center">
-            <div className="flex-1 flex flex-col items-center justify-center leading-tight">
+            <div className="flex-1 flex flex-col items-center justify-center leading-tight min-h-0">
               <div
-                className="font-display text-[11.5px] font-bold tracking-tight"
+                className="font-display text-[11px] font-bold tracking-tight leading-snug"
                 style={{ color: palette.titleColor }}
               >
                 {node.title}
               </div>
               <div
-                className="text-[9.5px] mt-0.5 line-clamp-2"
+                className="text-[9.5px] mt-0.5 line-clamp-2 leading-tight"
                 style={{ color: palette.subtitleColor }}
               >
                 {node.subtitle}
@@ -875,7 +973,7 @@ export function WorkflowGraphView({
           <p className="text-sm text-slate-600 mt-0.5">
             {job.title} ·{' '}
             <span className="font-mono text-xs text-slate-700 tabular-nums">
-              {completedNodes}/{WORKFLOW_NODES.length} nodes complete
+              {completedNodes}/{applicableNodesCount} nodes complete
             </span>
             {flowingEdges.length > 0 && (
               <>
@@ -1052,7 +1150,9 @@ export function WorkflowGraphView({
             onClick={() => onGoToCandidates()}
             className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 whitespace-nowrap self-start sm:self-auto"
           >
-            Review remaining candidates →
+            {pendingCandidatesCount > 0
+              ? `Review ${pendingCandidatesCount} remaining candidate${pendingCandidatesCount === 1 ? '' : 's'} →`
+              : 'View finalized candidates →'}
           </button>
         </div>
       )}
@@ -1062,30 +1162,106 @@ export function WorkflowGraphView({
         <div className="xl:col-span-9">
           {/* UNIFIED WORKFLOW SVG CANVAS */}
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-3 border-b border-slate-200 bg-blue-950 text-white flex items-center justify-between gap-4">
+            <div className="px-5 py-3 border-b border-slate-200 bg-blue-950 text-white flex flex-wrap items-center justify-between gap-3">
               <h2 className="font-display text-sm font-semibold tracking-tight">
                 HireIQ End-to-End LangGraph Workflow: Parallel Preparation, Evaluation, Review & Action
               </h2>
-              <span className="font-mono text-xs text-blue-200 tabular-nums whitespace-nowrap">
-                {workflow.completed
-                  ? 'Persisted to SQLite & Dashboard'
-                  : workflow.awaitingRecruiterDecision
-                    ? 'Paused at Recruiter Decision'
-                    : activeRunningNode
-                      ? `Active: ${activeRunningNode.title}`
-                      : anyFlowing
-                        ? 'Propagating state...'
-                        : workflow.phase1Complete
-                          ? 'Phase 1 Complete'
-                          : 'Ready'}
-              </span>
+              <div className="flex items-center gap-3">
+                <div
+                  className="inline-flex items-center bg-blue-900/70 border border-blue-800 rounded-lg p-0.5 text-xs"
+                  role="group"
+                  aria-label="Workflow canvas zoom controls"
+                >
+                  <button
+                    type="button"
+                    aria-label="Zoom out workflow graph"
+                    onClick={() => setCanvasZoom((z) => Math.max(0.65, Number((z - 0.15).toFixed(2))))}
+                    className="p-1 text-blue-100 hover:text-white hover:bg-blue-800/80 rounded"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="px-2 font-mono text-[11px] text-blue-100 tabular-nums select-none">
+                    {Math.round(canvasZoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Zoom in workflow graph"
+                    onClick={() => setCanvasZoom((z) => Math.min(1.85, Number((z + 0.15).toFixed(2))))}
+                    className="p-1 text-blue-100 hover:text-white hover:bg-blue-800/80 rounded"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Reset zoom and pan"
+                    onClick={() => {
+                      setCanvasZoom(1);
+                      if (canvasScrollRef.current) {
+                        canvasScrollRef.current.scrollTo({ left: 0, top: 0, behavior: 'smooth' });
+                      }
+                    }}
+                    className="p-1 text-blue-100 hover:text-white hover:bg-blue-800/80 rounded"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <span className="font-mono text-xs text-blue-200 tabular-nums whitespace-nowrap">
+                  {workflow.completed
+                    ? 'Persisted to SQLite & Dashboard'
+                    : workflow.awaitingRecruiterDecision
+                      ? 'Paused at Recruiter Decision'
+                      : activeRunningNode
+                        ? `Active: ${activeRunningNode.title}`
+                        : anyFlowing
+                          ? 'Propagating state...'
+                          : workflow.phase1Complete
+                            ? 'Phase 1 Complete'
+                            : 'Ready'}
+                </span>
+              </div>
             </div>
 
-            <div className="workflow-canvas-grid overflow-x-auto p-3">
+            <div
+              ref={canvasScrollRef}
+              onPointerDown={(e) => {
+                if ((e.target as HTMLElement).closest('[role="button"], button')) return;
+                const el = canvasScrollRef.current;
+                if (!el) return;
+                setIsPanning(true);
+                panOriginRef.current = {
+                  x: e.clientX,
+                  y: e.clientY,
+                  scrollLeft: el.scrollLeft,
+                  scrollTop: el.scrollTop,
+                };
+              }}
+              onPointerMove={(e) => {
+                if (!isPanning || !panOriginRef.current || !canvasScrollRef.current) return;
+                const dx = e.clientX - panOriginRef.current.x;
+                const dy = e.clientY - panOriginRef.current.y;
+                canvasScrollRef.current.scrollLeft = panOriginRef.current.scrollLeft - dx;
+                canvasScrollRef.current.scrollTop = panOriginRef.current.scrollTop - dy;
+              }}
+              onPointerUp={() => {
+                setIsPanning(false);
+                panOriginRef.current = null;
+              }}
+              onPointerLeave={() => {
+                setIsPanning(false);
+                panOriginRef.current = null;
+              }}
+              className={`workflow-canvas-grid overflow-auto max-h-[780px] p-3 select-none ${
+                isPanning ? 'cursor-grabbing' : 'cursor-grab'
+              }`}
+            >
               <svg
                 data-testid="workflow-unified-svg"
                 viewBox={`0 0 ${UNIFIED_VIEWBOX.width} ${UNIFIED_VIEWBOX.height}`}
-                className="w-full min-w-[820px] h-auto block"
+                style={{
+                  width: `${Math.round(canvasZoom * 100)}%`,
+                  minWidth: `${Math.round(820 * canvasZoom)}px`,
+                }}
+                className="h-auto block"
                 role="img"
                 aria-label="HireIQ Unified End-to-End Multi-Agent Workflow graph"
               >

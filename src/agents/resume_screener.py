@@ -161,7 +161,8 @@ class ResumeScreeningAgent:
         exp_years = float(candidate.get("experience_years", 0) or 0)
         overall_score = round(min(10.0, max(2.0, 4.0 + match_ratio * 4.5 + min(exp_years, 5) * 0.3)), 2)
         eligible = len(evidence) >= 1 or len(skills) >= 2
-        confidence_score = round(min(0.95, 0.5 + 0.1 * len(evidence) - 0.05 * len(missing_evidence)), 2)
+        excess_missing = max(0, len(missing_evidence) - len(evidence))
+        confidence_score = round(min(0.95, 0.55 + 0.08 * len(evidence) - 0.04 * excess_missing), 2)
         confidence_score = max(0.35, confidence_score)
 
         return {

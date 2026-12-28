@@ -236,6 +236,29 @@ export async function deleteBackendSession(sessionId: number): Promise<void> {
   await apiFetch(`/api/dashboard/sessions/${sessionId}`, { method: 'DELETE' });
 }
 
+export async function exportSessionCsv(sessionId: number): Promise<string> {
+  const token = getStoredToken();
+  const resp = await fetch(`${API_BASE}/api/dashboard/sessions/${sessionId}/export.csv`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!resp.ok) {
+    throw new Error(`CSV export failed (HTTP ${resp.status})`);
+  }
+  const disposition = resp.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] || `hireiq_session_${sessionId}.csv`;
+  const blob = await resp.blob();
+  const url = window.URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.URL.revokeObjectURL(url);
+  return filename;
+}
+
 export async function fetchRealSampleBatch(): Promise<{ jobDescription: string; files: File[] }> {
   const manifest = await apiFetch<{
     job_description: string;
@@ -337,6 +360,7 @@ export async function submitIncrementalDecision(payload: IncrementalDecisionPayl
 export async function confirmWorkflowSlots(payload: {
   runId: string;
   action: 'confirm' | 'request_new_availability' | 'return_to_recruiter';
+  confirmedCandidateUids?: string[];
   newIcalUrl?: string;
   manualSlots?: Array<Record<string, any>>;
   background?: boolean;
@@ -346,6 +370,7 @@ export async function confirmWorkflowSlots(payload: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       action: payload.action,
+      confirmed_candidate_uids: payload.confirmedCandidateUids,
       new_ical_url: payload.newIcalUrl || undefined,
       manual_slots: payload.manualSlots || undefined,
       background: payload.background ?? false,

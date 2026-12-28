@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, Plus, Search, Users } from 'lucide-react';
+import { ArrowRight, Download, Plus, Search, Trash2, Users } from 'lucide-react';
 import { Candidate, JobPosting } from '../types/hireiq';
 
 interface JobsViewProps {
@@ -9,6 +9,8 @@ interface JobsViewProps {
   onOpenWorkflow: (jobId: string) => void;
   onOpenCandidates: (jobId: string) => void;
   onOpenNewRun: () => void;
+  onExportCsv?: (job: JobPosting) => void;
+  onDeleteJob?: (job: JobPosting) => void;
 }
 
 type StatusFilter = 'all' | 'screening' | 'awaiting_review' | 'completed';
@@ -20,6 +22,8 @@ export function JobsView({
   onOpenWorkflow,
   onOpenCandidates,
   onOpenNewRun,
+  onExportCsv,
+  onDeleteJob,
 }: JobsViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -217,24 +221,53 @@ export function JobsView({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => onOpenWorkflow(job.id)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
                       >
-                        <span>Workflow Graph</span>
+                        <span>Workflow</span>
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => onOpenCandidates(job.id)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
                       >
                         <Users className="h-3.5 w-3.5" />
                         <span>Candidates</span>
                       </button>
                     </div>
+                    {job.backendSessionId && (onExportCsv || onDeleteJob) && (
+                      <div className="flex items-center gap-2">
+                        {onExportCsv && (
+                          <button
+                            type="button"
+                            onClick={() => onExportCsv(job)}
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 hover:bg-slate-100 hover:text-slate-900 rounded-lg transition-colors whitespace-nowrap"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Export CSV</span>
+                          </button>
+                        )}
+                        {onDeleteJob && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (window.confirm(`Delete "${job.title}" and all its candidates, slots, and audit logs?`)) {
+                                onDeleteJob(job);
+                              }
+                            }}
+                            aria-label={`Delete ${job.title}`}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg transition-colors whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               </article>

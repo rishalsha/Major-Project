@@ -3,6 +3,8 @@ import {
   BackendUser,
   checkBackendHealth,
   confirmWorkflowSlots,
+  deleteBackendSession,
+  exportSessionCsv,
   fetchCurrentUser,
   fetchDashboardBootstrap,
   getStoredToken,
@@ -749,6 +751,29 @@ export default function App() {
     return res;
   };
 
+  const handleExportJobCsv = async (job: JobPosting) => {
+    if (!job.backendSessionId) return;
+    try {
+      await exportSessionCsv(job.backendSessionId);
+    } catch (err: any) {
+      setLaunchError(err?.message || 'Failed to export session CSV.');
+    }
+  };
+
+  const handleDeleteJob = async (job: JobPosting) => {
+    if (!job.backendSessionId) return;
+    try {
+      await deleteBackendSession(job.backendSessionId);
+      const nextPreferred = job.id === activeJobId ? undefined : activeJobId;
+      if (job.id === activeJobId) {
+        setActiveJobId('');
+      }
+      await hydrateFromBackend(nextPreferred);
+    } catch (err: any) {
+      setLaunchError(err?.message || 'Failed to delete session.');
+    }
+  };
+
   const handleReturnToRecruiter = async () => {
     const job = activeJob;
     if (!job?.runId) return;
@@ -951,6 +976,8 @@ export default function App() {
                 setActiveSection('candidates');
               }}
               onOpenNewRun={handleOpenNewRun}
+              onExportCsv={handleExportJobCsv}
+              onDeleteJob={handleDeleteJob}
             />
           )}
 

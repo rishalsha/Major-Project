@@ -1764,6 +1764,7 @@ class RecruitmentOrchestrator:
         self,
         run_id: str,
         action: str,
+        confirmed_candidate_uids: Optional[List[str]] = None,
         new_ical_url: Optional[str] = None,
         manual_slots: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
@@ -1799,29 +1800,82 @@ class RecruitmentOrchestrator:
                     "status": "complete",
                     "scheduled_interviews": manual_slots,
                 }
-            state["slot_confirmed"] = True
-            scheduled = state.get("scheduled_interviews", {}).get("scheduled_interviews", [])
-            if scheduled:
+            scheduled = list(state.get("scheduled_interviews", {}).get("scheduled_interviews", []))
+            if confirmed_candidate_uids is not None:
+                confirmed_set = {uid for uid in confirmed_candidate_uids if uid}
+                confirmed_slots = [s for s in scheduled if s.get("candidate_uid") in confirmed_set]
+                unconfirmed_slots = [s for s in scheduled if s.get("candidate_uid") not in confirmed_set]
+            else:
+                confirmed_slots = scheduled
+                unconfirmed_slots = []
+
+            if scheduled and not confirmed_slots:
+                state["slot_confirmed"] = False
+                state["status"] = "awaiting_slot_confirmation"
+                state["current_step"] = "awaiting_slot_confirmation"
+                state["requires_frontend_action"] = True
+                state["frontend_action"] = {
+                    "type": "slot_confirmation",
+                    "title": "Confirm Proposed Interview Slots",
+                    "message": "Select at least one candidate slot to confirm, or request new availability.",
+                    "proposed_slots": scheduled,
+                }
+                db.upsert_workflow_run(run_id, state.get("session_id"), state.get("user_id"), "awaiting_slot_confirmation", "awaiting_slot_confirmation", state)
+                return dict(state)
+
+            if confirmed_slots:
                 cfg = state.get("workflow_config") or {}
                 job_t = state.get("jd_analysis", {}).get("job_title") or cfg.get("job_title", "Position")
-                scheduled = await self.scheduling_agent.sync_confirmed_slots_to_google_calendar(
-                    scheduled,
+                confirmed_slots = await self.scheduling_agent.sync_confirmed_slots_to_google_calendar(
+                    confirmed_slots,
                     job_title=job_t,
                     interview_mode=cfg.get("interview_mode", "online"),
                 )
+                for s in confirmed_slots:
+                    s["confirmation_status"] = "confirmed"
+                for s in unconfirmed_slots:
+                    s["confirmation_status"] = "proposed"
+                all_slots = confirmed_slots + unconfirmed_slots
                 state["scheduled_interviews"] = {
-                    "status": "complete",
-                    "scheduled_interviews": scheduled,
+                    "status": "complete" if not unconfirmed_slots else "partial",
+                    "scheduled_interviews": all_slots,
                 }
-                db.save_interview_slots(run_id, state.get("session_id"), scheduled, confirmation_status="confirmed")
-            db.add_audit_log("scheduling", "slots_confirmed", {"count": len(scheduled)}, run_id=run_id, session_id=state.get("session_id"), actor="recruiter")
-            # Run communication -> persist_dashboard directly via phase2 helper nodes
-            comm_updates = await self._node_communication(state)
+                db.save_interview_slots(run_id, state.get("session_id"), all_slots, confirmation_status="confirmed")
+            state["slot_confirmed"] = not unconfirmed_slots
+            db.add_audit_log(
+                "scheduling",
+                "slots_confirmed",
+                {
+                    "count": len(confirmed_slots),
+                    "unconfirmed_count": len(unconfirmed_slots),
+                    "confirmed_candidate_uids": [s.get("candidate_uid") for s in confirmed_slots if s.get("candidate_uid")],
+                },
+                run_id=run_id,
+                session_id=state.get("session_id"),
+                actor="recruiter",
+            )
+            # Run communication only for confirmed slots; keep unconfirmed slots proposed
+            comm_state: RecruitmentState = dict(state)
+            comm_state["scheduled_interviews"] = {
+                "status": "complete",
+                "scheduled_interviews": confirmed_slots,
+            }
+            comm_updates = await self._node_communication(comm_state)
             state.update(comm_updates)
             existing_decisions = state.get("recruiter_decisions") or {}
             ranked = state.get("ranking_results", {}).get("ranking_report", {}).get("ranked_candidates", [])
             all_decided = all((rc.get("candidate_uid") in existing_decisions) for rc in ranked) if ranked else True
-            if not all_decided:
+            if unconfirmed_slots:
+                state["status"] = "awaiting_slot_confirmation"
+                state["current_step"] = "awaiting_slot_confirmation"
+                state["requires_frontend_action"] = True
+                state["frontend_action"] = {
+                    "type": "slot_confirmation",
+                    "title": "Confirm Remaining Proposed Interview Slots",
+                    "message": "Some interview slots are still pending confirmation.",
+                    "proposed_slots": unconfirmed_slots,
+                }
+            elif not all_decided:
                 state["status"] = "awaiting_review"
                 state["current_step"] = "awaiting_recruiter_review"
                 state["requires_frontend_action"] = True
@@ -1838,7 +1892,7 @@ class RecruitmentOrchestrator:
                 "event_type": "node_completed",
                 "node_id": "sqlite_store",
             })
-            if all_decided:
+            if all_decided and not unconfirmed_slots:
                 publish_live_event(run_id, {
                     "stage": "dashboard",
                     "event_type": "node_completed",

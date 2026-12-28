@@ -166,10 +166,10 @@ Two ready-to-run batches (each containing a JD, 10 resumes spanning Strong → G
 ## Running Tests & Checks
 
 ```bash
-# Backend pytest suite (18 tests covering agents, split routing, concurrency, JD parsing & review/slot APIs)
+# Backend pytest suite (20 tests covering agents, split routing, concurrency, JD parsing & review/slot APIs)
 .venv/bin/pytest -v tests/test_hireiq_backend.py
 
-# Frontend TypeScript check, production build & workflow engine tests (7 tests)
+# Frontend TypeScript check, production build & workflow engine tests (8 tests)
 cd frontend
 npm run lint
 npm run build

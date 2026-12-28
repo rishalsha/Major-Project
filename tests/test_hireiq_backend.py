@@ -1678,3 +1678,114 @@ def test_fairness_does_not_overflag_minor_missing_evidence_and_truthful_meeting_
         company_name="HireIQ",
     )
     assert "Mode: Google Meet" in gmeet_email["body"]
+
+
+def test_no_duplicate_api_routes_and_partial_slot_confirmation(tmp_path, monkeypatch):
+    from collections import Counter
+    from fastapi.testclient import TestClient
+    import api.server as api_server
+    import database as db
+    from orchestration import RecruitmentOrchestrator
+
+    # 1. Verify no duplicate (method, path) routes exist on the FastAPI app
+    route_pairs = []
+    for route in api_server.app.routes:
+        methods = getattr(route, "methods", None)
+        path = getattr(route, "path", None)
+        if methods and path:
+            for method in methods:
+                if method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+                    route_pairs.append((method, path))
+    duplicates = {k: v for k, v in Counter(route_pairs).items() if v > 1}
+    assert duplicates == {}, f"Duplicate FastAPI routes found: {duplicates}"
+
+    # 2. Verify partial confirmed_candidate_uids confirms only selected candidate(s)
+    db_file = tmp_path / "test_partial_slots.db"
+    monkeypatch.setenv("HIREIQ_DB_PATH", str(db_file))
+    monkeypatch.setenv("HIREIQ_DISABLE_LLM", "1")
+    monkeypatch.setenv("SMTP_TEST_MODE", "true")
+    db.init_database()
+
+    with TestClient(api_server.app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "username": "slot_tester",
+                "email": "slot_tester@example.com",
+                "company_name": "HireIQ",
+                "password": "password123",
+            },
+        )
+        assert reg.status_code == 200
+        headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+        user_id = reg.json()["user"]["id"]
+
+        run_id = "run-partial-slots-test"
+        session_id = db.save_session_to_db(
+            user_id=user_id,
+            session_name="Partial Slot Session",
+            job_description="Python engineer",
+            job_title="Python Engineer",
+            resume_count=2,
+            workflow_config={"job_title": "Python Engineer", "interview_mode": "online"},
+            results_data={"job_title": "Python Engineer"},
+        )
+        state = {
+            "run_id": run_id,
+            "session_id": session_id,
+            "user_id": user_id,
+            "status": "awaiting_slot_confirmation",
+            "current_step": "awaiting_slot_confirmation",
+            "jd_analysis": {"job_title": "Python Engineer"},
+            "workflow_config": {"job_title": "Python Engineer", "interview_mode": "online"},
+            "ranking_results": {
+                "ranking_report": {
+                    "ranked_candidates": [
+                        {"candidate_uid": "CAND-001", "rank": 1},
+                        {"candidate_uid": "CAND-002", "rank": 2},
+                    ]
+                }
+            },
+            "recruiter_decisions": {
+                "CAND-001": {"decision": "APPROVE INTERVIEW"},
+                "CAND-002": {"decision": "APPROVE INTERVIEW"},
+            },
+            "scheduled_interviews": {
+                "status": "complete",
+                "scheduled_interviews": [
+                    {
+                        "candidate_uid": "CAND-001",
+                        "candidate_name": "Alice One",
+                        "candidate_email": "alice@example.com",
+                        "interview_date": "2026-12-20",
+                        "interview_time": "10:00",
+                        "duration_minutes": 60,
+                    },
+                    {
+                        "candidate_uid": "CAND-002",
+                        "candidate_name": "Bob Two",
+                        "candidate_email": "bob@example.com",
+                        "interview_date": "2026-12-20",
+                        "interview_time": "11:15",
+                        "duration_minutes": 60,
+                    },
+                ],
+            },
+        }
+        db.upsert_workflow_run(run_id, session_id, user_id, "awaiting_slot_confirmation", "awaiting_slot_confirmation", state)
+        db.save_interview_slots(run_id, session_id, state["scheduled_interviews"]["scheduled_interviews"], confirmation_status="proposed")
+
+        resp = client.post(
+            f"/api/workflows/{run_id}/confirm-slots",
+            headers=headers,
+            json={"action": "confirm", "confirmed_candidate_uids": ["CAND-001"]},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "awaiting_slot_confirmation"
+        slots = db.get_interview_slots(run_id)
+        by_uid = {s["candidate_uid"]: s["confirmation_status"] for s in slots}
+        assert by_uid == {"CAND-001": "confirmed", "CAND-002": "proposed"}
+        invites = body["communication_results"]["invitations"]["sent_emails"]
+        assert len(invites) == 1
+        assert invites[0]["email"] == "alice@example.com"

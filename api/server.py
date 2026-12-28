@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import tempfile
 import time
@@ -35,8 +36,14 @@ from src.utils.file_parser import ResumeParser
 from src.utils.jd_analyzer import SemanticJDAnalyzer
 from src.utils.llm_helper import get_gemini_api_key, get_gemini_model
 
-TOKEN_SECRET = os.getenv("HIREIQ_AUTH_SECRET", "hireiq-dev-secret-change-in-prod").encode("utf-8")
+_DEFAULT_DEV_SECRET = "hireiq-dev-secret-change-in-prod"
+TOKEN_SECRET = os.getenv("HIREIQ_AUTH_SECRET", _DEFAULT_DEV_SECRET).encode("utf-8")
 TOKEN_TTL_SECONDS = int(os.getenv("HIREIQ_TOKEN_TTL_SECONDS", "86400"))
+
+if os.getenv("HIREIQ_AUTH_SECRET") is None:
+    logging.getLogger(__name__).warning(
+        "HIREIQ_AUTH_SECRET is not set; using default development secret. Set a strong secret in production."
+    )
 
 
 # ================================================================
@@ -158,6 +165,7 @@ class ManualReviewDecisionRequest(BaseModel):
 
 class SlotConfirmationRequest(BaseModel):
     action: str = Field(..., pattern="^(confirm|request_new_availability|return_to_recruiter)$")
+    confirmed_candidate_uids: Optional[List[str]] = None
     new_ical_url: Optional[str] = None
     manual_slots: Optional[List[Dict[str, Any]]] = None
     background: bool = False
@@ -218,7 +226,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-cors_origins_env = os.getenv("HIREIQ_CORS_ORIGINS", "*")
+cors_origins_env = os.getenv(
+    "HIREIQ_CORS_ORIGINS",
+    "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173",
+)
 allow_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
 
 app.add_middleware(
@@ -750,51 +761,6 @@ async def submit_review_decision(
     }
 
 
-@app.post("/api/workflows/{run_id}/inbound-reply")
-async def process_inbound_candidate_reply(
-    run_id: str,
-    payload: InboundReplyRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    record = db.get_workflow_run(run_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Workflow run not found")
-    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
-
-    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
-    res = await orchestrator.process_candidate_reply(
-        run_id=run_id,
-        candidate_email=payload.candidate_email,
-        subject=payload.subject,
-        body=payload.body,
-        candidate_uid=payload.candidate_uid,
-    )
-    return {
-        "run_id": run_id,
-        "candidate_uid": res.get("candidate_uid"),
-        "parsed_reply": res.get("parsed_reply"),
-        "status": res.get("status"),
-        "current_step": res.get("current_step"),
-        "scheduled_interviews": res.get("scheduled_interviews", {}),
-    }
-
-
-@app.post("/api/workflows/{run_id}/poll-replies")
-async def poll_candidate_imap_replies(
-    run_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    record = db.get_workflow_run(run_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Workflow run not found")
-    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
-
-    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
-    return await orchestrator.poll_and_process_candidate_replies(run_id)
-
-
 @app.post("/api/workflows/{run_id}/manual-review-decision")
 async def submit_manual_review_decision(
     run_id: str,
@@ -828,51 +794,6 @@ async def submit_manual_review_decision(
         "communication_results": updated_state.get("communication_results", {}),
         "state": _sanitize_state_for_api(updated_state),
     }
-
-
-@app.post("/api/workflows/{run_id}/inbound-reply")
-async def process_inbound_candidate_reply(
-    run_id: str,
-    payload: InboundReplyRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    record = db.get_workflow_run(run_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Workflow run not found")
-    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
-
-    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
-    res = await orchestrator.process_candidate_reply(
-        run_id=run_id,
-        candidate_email=payload.candidate_email,
-        subject=payload.subject,
-        body=payload.body,
-        candidate_uid=payload.candidate_uid,
-    )
-    return {
-        "run_id": run_id,
-        "candidate_uid": res.get("candidate_uid"),
-        "parsed_reply": res.get("parsed_reply"),
-        "status": res.get("status"),
-        "current_step": res.get("current_step"),
-        "scheduled_interviews": res.get("scheduled_interviews", {}),
-    }
-
-
-@app.post("/api/workflows/{run_id}/poll-replies")
-async def poll_candidate_imap_replies(
-    run_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    record = db.get_workflow_run(run_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Workflow run not found")
-    if record.get("user_id") != current_user["id"] and current_user.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Not authorized for this workflow run")
-
-    orchestrator = _build_orchestrator(record["state"].get("workflow_config"))
-    return await orchestrator.poll_and_process_candidate_replies(run_id)
 
 
 @app.get("/api/workflows/{run_id}/slots")
@@ -920,6 +841,7 @@ async def confirm_slots(
                 await orchestrator.submit_slot_confirmation(
                     run_id=run_id,
                     action=payload.action,
+                    confirmed_candidate_uids=payload.confirmed_candidate_uids,
                     new_ical_url=payload.new_ical_url,
                     manual_slots=payload.manual_slots,
                 )
@@ -944,6 +866,7 @@ async def confirm_slots(
     updated_state = await orchestrator.submit_slot_confirmation(
         run_id=run_id,
         action=payload.action,
+        confirmed_candidate_uids=payload.confirmed_candidate_uids,
         new_ical_url=payload.new_ical_url,
         manual_slots=payload.manual_slots,
     )

@@ -42,12 +42,11 @@ HireIQ/
 │       ├── link_extractor.py           # Shared GitHub/LinkedIn/portfolio URL extractor
 │       └── llm_helper.py               # Dual Gemini REST + local Ollama (`qwen2.5:7b`) client with retries & .env resolution
 ├── tests/
-│   └── test_hireiq_backend.py          # Automated pytest suite (18 tests) for agents, split routing, concurrency, LangGraph & FastAPI
+│   └── test_hireiq_backend.py          # Automated pytest suite (20 tests) for agents, split routing, concurrency, LangGraph & FastAPI
 ├── database.py                         # SQLite schema, migrations, bcrypt auth, audit logs & queries
 ├── orchestration.py                    # Two-phase LangGraph StateGraphs + SSE pub/sub
 ├── clear_db.sh                         # Clean SQLite workflow data reset utility (--all for full reset)
 ├── start.sh                            # Single-command launcher for FastAPI + Vite
-├── app.py                              # Legacy Streamlit UI (retained for compatibility)
 ├── BACKEND_API_PLAN.md                 # REST + SSE API specification
 └── requirements.txt                    # Python dependencies
 ```
@@ -95,9 +94,9 @@ SQLite Database File: `recruitment.db` (overrideable via `HIREIQ_DB_PATH`).
 # Single command startup (FastAPI backend + Vite React UI)
 ./start.sh
 
-# Backend automated tests (18 tests)
+# Backend automated tests (20 tests)
 .venv/bin/pytest -v tests/test_hireiq_backend.py
 
-# Frontend TypeScript check, build & workflow engine tests (7 tests)
+# Frontend TypeScript check, build & workflow engine tests (8 tests)
 cd frontend && npm run lint && npm run build && npx tsx --test src/engine/workflowEngine.test.ts
 ```

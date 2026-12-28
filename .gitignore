@@ -1,6 +1,7 @@
 # 1. Environment & Secrets (CRITICAL)
 .env
 .env.*
+!.env.example
 config/smtp_config.json
 config/calendar_config.json
 config/secrets.json
@@ -10,25 +11,17 @@ config/secrets.json
 *.sqlite
 *.sqlite3
 recruitment.db
-database.py  # ONLY if this contains hardcoded credentials, otherwise keep it! 
-# (Note: standard database.py usually contains logic, not data. I will assume logic and keep it, UNLESS you want to hide it.)
-# actually, database.py usually has schema. I'll remove it from ignore unless it's a mistake in previous file.
-# The previous file ignored it, checking if I should keep ignoring it. 
-# Usually .py files are code. 
-# I will keep it in ignore if the user previously had it, but normally it shouldn't be ignored.
-# Wait, the previous file had 'database.py' in ignore. I will query the user? 
-# No, I wil just keep the previous ignores plus new ones, but cleaner.
 
 # 3. Session & Runtime Data
-session_*/
-output/
-data/
-temp/
+/session_*/
+/output/
+/data/
+/temp/
 job_description.txt
 *.zip
 *.pdf
 *.docx
-reporting/
+/reporting/
 
 # 4. Python & System
 __pycache__/
@@ -51,14 +44,7 @@ comparison_reports/
 comparison_results/
 performance_reports/
 
-# 6. Local-only Source Files (User Requested)
-api.py
-main.py
-evaluation_scripts/
-eval_data/
-templates/
-
-# 6. Local-only Source Files (User Requested)
+# 6. Local-only Source Files
 api.py
 main.py
 evaluation_scripts/

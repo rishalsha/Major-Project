@@ -17,12 +17,16 @@ import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
 
 import database as db
 from config.workflow_config import WorkflowConfig
